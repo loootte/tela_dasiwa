@@ -531,6 +531,8 @@ constexpr MatrixCaps caps_for(linear::Format fmt, linear::Path path) {
                   .requires_sm120_gemm = true};
       }
       break;
+    case linear::Format::int8_cb4:
+      break;
   }
   return {};
 }

@@ -1197,6 +1197,7 @@ const char* quant_label(const gpu::Precision& p) noexcept {
   switch (p.weights) {
     case linear::Format::int4: return p.linear == linear::Path::w4a8 ? "W4A8" : "W4A4";
     case linear::Format::int8: return "W8A8";
+    case linear::Format::int8_cb4: return "W4A8CB";
     case linear::Format::bf16: return "BF16";
     case linear::Format::nvfp4: return p.linear == linear::Path::w4a8 ? "NVFP4A8" : "NVFP4";
   }

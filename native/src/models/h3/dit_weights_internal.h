@@ -26,6 +26,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace tela::quant {
+struct AsymCatalog;
+}
+
 namespace tela::model::detail {
 
 inline constexpr std::string_view root = k_h3_default_root;
@@ -60,6 +64,7 @@ struct Load {
   std::size_t block_stage_bytes = 0;
   bool block_borrow = false;
   bool block_spill = false;
+  mutable std::unordered_map<const Safetensors*, std::shared_ptr<const quant::AsymCatalog>> asym_catalogs;
 
   void* alloc(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> mapping = {},
               std::size_t file_offset = 0) const {

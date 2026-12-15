@@ -250,6 +250,7 @@ Result run_cell(const Entry& e, linear::Input input, const DeviceBuf<__nv_bfloat
       case linear::Format::int8: return verify_int8(input, x_dev, act_ref, rng);
       case linear::Format::int4: return verify_int4(e.path, input, x_dev, act_ref, rng);
       case linear::Format::nvfp4: return verify_nvfp4(e.path, e.nvfp4_rank, input, x_dev, act_ref, rng);
+      case linear::Format::int8_cb4: return {true, true, 0.0, "covered by asym_w4a8 tests"};
     }
   } catch (const std::invalid_argument& ex) {
     return {true, true, 0.0, std::string("invalid_argument: ") + ex.what()};

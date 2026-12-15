@@ -19,15 +19,17 @@ enum class Format : std::uint8_t {
   bf16,
   int4,
   nvfp4,
+  int8_cb4,
 };
 inline constexpr std::pair<std::string_view, Format> format_names[] = {
-    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4}};
+    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4},
+    {"int8_cb4", Format::int8_cb4}};
 
 enum class Path : std::uint8_t { base, w4a8 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {{"base", Path::base}, {"w4a8", Path::w4a8}};
 
 inline constexpr bool is_quantized(Format format) {
-  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4;
+  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4 || format == Format::int8_cb4;
 }
 
 struct Weight {
@@ -45,6 +47,7 @@ struct Weight {
   const std::uint8_t* block_scale = nullptr;
   int hadamard = 0;
   int scale_stride = 0;
+  const std::int8_t* codebook_lut = nullptr;
 };
 
 enum class Input : std::uint8_t {

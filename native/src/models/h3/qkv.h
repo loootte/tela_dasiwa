@@ -30,7 +30,8 @@ struct QkvGroup {
     if (qkv.out_features() % 3 || begin < 0 || width <= 0 || begin > stride - width)
       throw std::invalid_argument("QkvGroup: invalid head slice");
     shared = {};
-    if (qkv.format == linear::Format::int8 && lora::can_share_down(qkv.branch, qkv.in_features(), qkv.out_features()))
+    if ((qkv.format == linear::Format::int8 || qkv.format == linear::Format::int8_cb4) &&
+        lora::can_share_down(qkv.branch, qkv.in_features(), qkv.out_features()))
       shared = qkv.branch;
     for (int p = 0; p < 3; ++p) {
       const int row0 = p * stride + begin;

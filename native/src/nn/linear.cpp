@@ -227,7 +227,7 @@ CodedTensor CodedTensor::at(linear::Format fmt, linear::Path p, void* mem, int r
   out.codes = base;
   if (fmt == linear::Format::bf16) {
     if (base) out.plain = {reinterpret_cast<const __nv_bfloat16*>(base), r, c};
-  } else if (fmt == linear::Format::int8) {
+  } else if (fmt == linear::Format::int8 || fmt == linear::Format::int8_cb4) {
     if (base) out.scale = reinterpret_cast<float*>(base + round_up(std::size_t(r) * c, std::size_t(256)));
   } else if (fmt == linear::Format::int4) {
     const int grp = (group == 256 || group == 128) ? group : 64;
@@ -276,7 +276,7 @@ CodedTensor CodedTensor::slice(int r0, int n) const {
   }
   if (format == linear::Format::bf16) {
     out.codes = static_cast<__nv_bfloat16*>(codes) + std::size_t(r0) * cols;
-  } else if (format == linear::Format::int8) {
+  } else if (format == linear::Format::int8 || format == linear::Format::int8_cb4) {
     out.codes = static_cast<std::int8_t*>(codes) + std::size_t(r0) * cols;
     out.scale = scale ? (scale + r0) : nullptr;
   } else {

@@ -3,11 +3,13 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "kernels/linear/asym_w4a8.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <format>
+#include <stdexcept>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -92,8 +94,19 @@ void apply_quant(Options& opts, std::string_view value) {
   };
 
   if (part == "dit") {
-    const auto [fmt, path] = named("quant", value, k_dit, type);
-    opts.overrides.weights = fmt, opts.overrides.linear = path;
+    if (type == "asym_w4a8" || type.starts_with("asym_w4a8:")) {
+      try {
+        linear::int8_cb4::set_runtime(
+            linear::int8_cb4::parse_runtime(type == "asym_w4a8" ? std::string_view("asym_w4a8:int8") : std::string_view(type)));
+      } catch (const std::invalid_argument& ex) {
+        fail("quant", value, ex.what());
+      }
+      opts.overrides.weights = linear::Format::int8;
+      opts.overrides.linear = linear::Path::base;
+    } else {
+      const auto [fmt, path] = named("quant", value, k_dit, type);
+      opts.overrides.weights = fmt, opts.overrides.linear = path;
+    }
   } else if (part == "attn") {
     opts.overrides.dense = opts.overrides.sparse = named("quant", value, k_attn, type);
   } else if (part == "attn-dense") {
