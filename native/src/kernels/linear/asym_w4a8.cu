@@ -1,7 +1,12 @@
 #include "kernels/linear/asym_w4a8.h"
 
 #include "core/check.h"
+#include "core/log.h"
 #include "core/math.h"
+#include "kernels/common/launch.cuh"
+#include "kernels/common/mma.cuh"
+#include "kernels/linear/asym_w4a8_common.cuh"
+#include "kernels/linear/w4a8_signmag_common.cuh"
 
 #include <algorithm>
 #include <cuda_bf16.h>
@@ -10,6 +15,13 @@
 
 namespace tela::linear::int8_cb4 {
 namespace {
+
+using namespace tela::kernels;
+
+constexpr int k_tn = 128;
+constexpr int k_bk = 128;
+constexpr int k_nt = 256;
+constexpr int k_wstride = 80;
 
 struct Blob {
   void* ptr = nullptr;
@@ -211,6 +223,203 @@ void multiply_swiglu_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, 
   }
 }
 
+struct GemmParams {
+  const std::int8_t* q_a;
+  const float* row_scale;
+  const std::uint8_t* packed;
+  const std::uint8_t* group_scale;
+  const float* channel_scale;
+  const std::int8_t* lut;
+  const __nv_bfloat16* bias;
+  __nv_bfloat16* y;
+  int m;
+  int n;
+  int k;
+};
+
+template <int k_tm>
+__global__ void __launch_bounds__(k_nt, 2) cb4_gemm_kernel(const GemmParams g) {
+  constexpr int k_mt = k_tm / 16;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int grp = lane >> 2;
+  const int c = lane & 3;
+
+  const int m0 = static_cast<int>(blockIdx.y) * k_tm;
+  const int n0 = static_cast<int>(blockIdx.x) * k_tn;
+  if (m0 >= g.m || n0 >= g.n) return;
+
+  __shared__ __align__(16) std::int8_t lut[256 * 16];
+  __shared__ __align__(128) std::uint8_t a_smem[2][k_tm * k_bk];
+  __shared__ __align__(128) std::uint8_t w_smem[2][k_tn * k_wstride];
+
+  *reinterpret_cast<uint4*>(lut + tid * 16) =
+      *reinterpret_cast<const uint4*>(g.lut + static_cast<std::size_t>(tid) * 16);
+
+  const int n_ks = g.k / k_bk;
+  const int code_row_bytes = g.k >> 1;
+  const int gs_row_bytes = g.k >> 4;
+  const std::uint32_t a_off0 = static_cast<std::uint32_t>(2 * swizzle_chunk<8>(lane & 15, lane >> 4));
+  const int a_ch = tid & 7;
+  const int a_r0 = tid >> 3;
+  const int w_r0 = tid >> 2;
+  const int w_ch = tid & 3;
+
+  auto load_stage = [&](int stage, int ks) {
+    const std::uint32_t a_base = smem_addr(a_smem[stage]);
+    std::uint8_t* w_slot = w_smem[stage];
+#pragma unroll
+    for (int i = 0; i < k_tm / 32; ++i) {
+      const int r = a_r0 + 32 * i;
+      const int gr = m0 + r;
+      const int safe_r = gr < g.m ? gr : (g.m - 1);
+      const std::uint32_t dst = a_base + static_cast<std::uint32_t>(2 * swizzle_chunk<8>(r, a_ch));
+      cp_async16(dst, g.q_a + static_cast<std::size_t>(safe_r) * g.k + ks * k_bk + a_ch * 16, gr < g.m ? 16 : 0);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int r = w_r0 + 64 * i;
+      const int gn = n0 + r;
+      const int safe_n = gn < g.n ? gn : (g.n - 1);
+      cp_async16(w_slot + r * k_wstride + w_ch * 16,
+                 g.packed + static_cast<std::size_t>(safe_n) * code_row_bytes + ks * 64 + w_ch * 16,
+                 gn < g.n ? 16 : 0);
+    }
+    if (tid < k_tn) {
+      std::uint8_t* gs_dst = w_slot + tid * k_wstride + 64;
+      if (n0 + tid < g.n) {
+        cp_async8(gs_dst, g.group_scale + static_cast<std::size_t>(n0 + tid) * gs_row_bytes + ks * 8);
+      } else {
+        *reinterpret_cast<uint2*>(gs_dst) = make_uint2(0u, 0u);
+      }
+    }
+  };
+
+  std::int32_t iacc[k_mt][2][4];
+#pragma unroll
+  for (int mt = 0; mt < k_mt; ++mt) {
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) iacc[mt][nt][0] = iacc[mt][nt][1] = iacc[mt][nt][2] = iacc[mt][nt][3] = 0;
+  }
+
+  load_stage(0, 0);
+  cp_async_commit();
+
+#pragma unroll 1
+  for (int ks = 0; ks < n_ks; ++ks) {
+    const int cur = ks & 1;
+    if (ks + 1 < n_ks) {
+      load_stage(cur ^ 1, ks + 1);
+      cp_async_commit();
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
+    __syncthreads();
+
+    const std::uint32_t a_stage = smem_addr(a_smem[cur]);
+    const std::uint8_t* w_stage = w_smem[cur];
+    const std::uint8_t* wr0 = w_stage + (warp * 16 + grp) * k_wstride;
+    const std::uint8_t* wr1 = w_stage + (warp * 16 + 8 + grp) * k_wstride;
+
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const int base = ((kk & 1) * 32) + c * 4;
+      const int hi = kk >= 2 ? 64 : 0;
+      const std::uint32_t b00 = lut_k4(wr0, lut, base + hi);
+      const std::uint32_t b01 = lut_k4(wr0, lut, base + 16 + hi);
+      const std::uint32_t b10 = lut_k4(wr1, lut, base + hi);
+      const std::uint32_t b11 = lut_k4(wr1, lut, base + 16 + hi);
+      const std::uint32_t a_kk = a_stage + (a_off0 ^ static_cast<std::uint32_t>(kk << 5));
+#pragma unroll
+      for (int mt = 0; mt < k_mt; ++mt) {
+        std::uint32_t a_frag[4];
+        ldmatrix_x4(a_frag, a_kk + static_cast<std::uint32_t>(mt * 16 * k_bk));
+        mma_m16n8k32_s8(iacc[mt][0], a_frag, b00, b01);
+        mma_m16n8k32_s8(iacc[mt][1], a_frag, b10, b11);
+      }
+    }
+    if (ks + 1 < n_ks) __syncthreads();
+  }
+
+  float cs[2][2];
+  float bcs[2][2];
+#pragma unroll
+  for (int nt = 0; nt < 2; ++nt) {
+    const int col0 = n0 + warp * 16 + nt * 8 + c * 2;
+    cs[nt][0] = col0 < g.n ? __ldg(g.channel_scale + col0) : 0.f;
+    cs[nt][1] = col0 + 1 < g.n ? __ldg(g.channel_scale + col0 + 1) : 0.f;
+    if (g.bias) {
+      bcs[nt][0] = col0 < g.n ? __bfloat162float(__ldg(g.bias + col0)) : 0.f;
+      bcs[nt][1] = col0 + 1 < g.n ? __bfloat162float(__ldg(g.bias + col0 + 1)) : 0.f;
+    } else {
+      bcs[nt][0] = bcs[nt][1] = 0.f;
+    }
+  }
+
+  const bool u32_ok = ((g.n & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(g.y) & 3u) == 0u);
+#pragma unroll
+  for (int mt = 0; mt < k_mt; ++mt) {
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int row = m0 + mt * 16 + grp + half * 8;
+      if (row >= g.m) continue;
+      const float rs = __ldg(g.row_scale + row);
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int col0 = n0 + warp * 16 + nt * 8 + c * 2;
+        if (col0 >= g.n) continue;
+        float acc0 = 0.f, acc1 = 0.f;
+        const float2 v = w4a8_signmag::dequant_pair<false>(iacc[mt][nt][2 * half], iacc[mt][nt][2 * half + 1], rs,
+                                                           cs[nt][0], cs[nt][1], acc0, acc1);
+        const float y0 = v.x + bcs[nt][0];
+        const float y1 = v.y + bcs[nt][1];
+        w4a8_signmag::store_bf16_pair(g.y + static_cast<std::size_t>(row) * g.n + col0, col0, g.n, y0, y1, u32_ok);
+      }
+    }
+  }
+}
+
+bool fused_ok(const Weight& w) {
+  return runtime() == Runtime::fused && device_cc() >= 80 && w.cols > 0 && (w.cols % 128) == 0 && w.codes &&
+         w.block_scale && w.scale && w.codebook_lut;
+}
+
+void multiply_fused(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  check_packed(x, w, "int8_cb4 fused multiply");
+  if (x.rows == 0) return;
+  if (!x.codes || !x.scale) throw std::invalid_argument("int8_cb4 fused multiply: null activation");
+  const GemmParams g{static_cast<const std::int8_t*>(x.codes),
+                     x.scale,
+                     static_cast<const std::uint8_t*>(w.codes),
+                     w.block_scale,
+                     w.scale,
+                     w.codebook_lut,
+                     w.bias,
+                     y,
+                     x.rows,
+                     w.rows,
+                     w.cols};
+  const unsigned grid_x = static_cast<unsigned>(tela::div_up(g.n, k_tn));
+  const int tm = g.m <= 32 ? 32 : 64;
+  const unsigned grid_y = static_cast<unsigned>(tela::div_up(g.m, tm));
+  if (grid_y > 65535u) throw std::invalid_argument("int8_cb4 fused multiply: M tile grid exceeds 65535");
+  const dim3 grid(grid_x, grid_y);
+  if (tm == 32) cb4_gemm_kernel<32><<<grid, k_nt, 0, stream>>>(g);
+  else cb4_gemm_kernel<64><<<grid, k_nt, 0, stream>>>(g);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void note_fused_fallback() {
+  static bool once = false;
+  if (once) return;
+  once = true;
+  log("dit", "asym_w4a8 fused GEMM fell back to chunked INT8 (phase 2a) for a layer that is not sm_80+ or K%128");
+}
+
+}
+
 void reserve_workspace(std::size_t bytes) { ensure_workspace(nullptr, bytes); }
 
 void release_workspace() noexcept {
@@ -220,6 +429,8 @@ void release_workspace() noexcept {
 }
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  if (fused_ok(w)) return multiply_fused(x, w, y, stream);
+  if (runtime() == Runtime::fused) note_fused_fallback();
   multiply_chunked(x, w, y, stream);
 }
 

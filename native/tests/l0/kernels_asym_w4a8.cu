@@ -1,4 +1,5 @@
 #include "check.h"
+#include "kernels/common/launch.cuh"
 #include "kernels/linear/asym_w4a8.h"
 #include "kernels/linear/asym_w4a8_ref.h"
 #include "test_gpu_utils.h"
@@ -99,6 +100,11 @@ int main() {
     run_case(Runtime::chunk, 1, 128, 128, "2a M=1");
     run_case(Runtime::chunk, 7, 256, 256, "2a M=7");
     run_case(Runtime::chunk, 33, 384, 256, "2a partial tile");
+    if (tela::kernels::device_cc() >= 80) {
+      run_case(Runtime::fused, 1, 128, 128, "2b M=1");
+      run_case(Runtime::fused, 7, 256, 256, "2b M=7");
+      run_case(Runtime::fused, 40, 384, 256, "2b partial tile");
+    }
     tela::linear::int8_cb4::set_runtime(Runtime::int8);
     tela::linear::int8_cb4::release_workspace();
   });
