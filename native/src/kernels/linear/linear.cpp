@@ -325,19 +325,6 @@ std::size_t scratch_bytes(int rows, int cols, Epilogue epilogue) {
   return codes + scales + bias + ytmp;
 }
 
-void reserve_workspace(std::size_t) {}
-void release_workspace() noexcept {}
-
-void multiply(const Coded&, const Weight&, __nv_bfloat16*, cudaStream_t) {
-  throw std::runtime_error("int8_cb4 multiply requires the packed GEMM runtime");
-}
-void multiply_gate(const Coded&, const Weight&, const Gate&, cudaStream_t) {
-  throw std::runtime_error("int8_cb4 multiply_gate requires the packed GEMM runtime");
-}
-void multiply_swiglu(const Coded&, const Weight&, __nv_bfloat16*, cudaStream_t) {
-  throw std::runtime_error("int8_cb4 multiply_swiglu requires the packed GEMM runtime");
-}
-
 }
 
 }
