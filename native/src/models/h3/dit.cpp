@@ -941,6 +941,7 @@ linear::Weight rebase_linear(linear::Weight w, std::uintptr_t old_base, std::uin
   w.w_scale = shift_ptr(w.w_scale, d); w.block_scale = shift_ptr(w.block_scale, d);
   w.lora_up = shift_ptr(w.lora_up, d); w.lora_down = shift_ptr(w.lora_down, d);
   w.smooth_scale = shift_ptr(w.smooth_scale, d);
+  w.codebook_lut = shift_ptr(w.codebook_lut, d);
   return w;
 }
 
