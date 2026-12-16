@@ -23,8 +23,11 @@ enum class Epilogue : std::uint8_t { plain, gate, swiglu };
 
 std::size_t scratch_bytes(int rows, int cols, Epilogue epilogue);
 
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch);
-void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, void* scratch);
-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch);
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch,
+              std::size_t scratch_bytes);
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, void* scratch,
+                   std::size_t scratch_bytes);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch,
+                     std::size_t scratch_bytes);
 
 }

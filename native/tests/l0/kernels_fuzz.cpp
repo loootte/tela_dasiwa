@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "gpu/profile.h"
 #include "int8_oracle.h"
+#include "kernels/linear/asym_w4a8.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
@@ -532,6 +533,10 @@ constexpr MatrixCaps caps_for(linear::Format fmt, linear::Path path) {
       }
       break;
     case linear::Format::int8_cb4:
+      switch (path) {
+        case linear::Path::base:
+        case linear::Path::w4a8: return {.plain = true, .swiglu = true, .gelu_tanh = true, .quantize_norm = true};
+      }
       break;
   }
   return {};
@@ -688,6 +693,51 @@ void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng
             CUDA_CHECK(cudaStreamSynchronize(stream));
             check_out(y_d.download(stream), ref, 0.03, 0.03, cell);
             ++cells_checked;
+          } else if (fmt == linear::Format::int8_cb4) {
+            std::vector<std::uint8_t> packed(sz(n, k / 2));
+            std::vector<std::uint8_t> rel(sz(n, k / 16), 0x38);
+            std::vector<float> channel(sz(n));
+            std::vector<std::int8_t> codes(sz(n, k));
+            for (int r = 0; r < n; ++r) {
+              channel[sz(r)] = static_cast<float>(0.015625 * (1 + int(rng.next() % 4u)));
+              for (int col = 0; col < k; col += 2) {
+                const int lo = int(rng.next() % 16u);
+                const int hi = int(rng.next() % 16u);
+                packed[sz(r, k / 2) + sz(col / 2)] = static_cast<std::uint8_t>(lo | (hi << 4));
+                codes[sz(r, k) + sz(col)] = static_cast<std::int8_t>(lo - 8);
+                codes[sz(r, k) + sz(col + 1)] = static_cast<std::int8_t>(hi - 8);
+              }
+            }
+            std::vector<double> ref(sz(m, n), 0.0);
+            for (int mi = 0; mi < m; ++mi) {
+              const auto x_rot = oracle::rotate(test_gpu::to_f64(x_eff.data() + sz(mi, k), sz(k)));
+              for (int ni = 0; ni < n; ++ni) {
+                double acc = 0.0;
+                for (int col = 0; col < k; ++col) acc += x_rot[sz(col)] * double(codes[sz(ni, k) + sz(col)]);
+                ref[sz(mi, n) + sz(ni)] = acc * double(channel[sz(ni)]);
+              }
+            }
+            DeviceBuf<std::byte> wmem(linear::weight_bytes(linear::Format::int8_cb4, n, k));
+            linear::Weight w = linear::int8_cb4::place(wmem.ptr, n, k);
+            w.asym = linear::AsymMode::chunk;
+            std::vector<std::int8_t> lut(256 * 16, 0);
+            for (int c = 0; c < 16; ++c) lut[0x38 * 16 + c] = static_cast<std::int8_t>(c - 8);
+            CUDA_CHECK(cudaMemcpy(w.codes, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(const_cast<std::uint8_t*>(w.block_scale), rel.data(), rel.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(w.scale, channel.data(), channel.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(const_cast<std::int8_t*>(w.codebook_lut), lut.data(), lut.size() * sizeof(std::int8_t),
+                                  cudaMemcpyHostToDevice));
+            DeviceBuf<std::uint8_t> mem(linear::coded_bytes(fmt, input, m, k, path));
+            DeviceBuf<__nv_bfloat16> y_d(sz(m, n));
+            const std::size_t scratch_n = linear::int8_cb4::scratch_bytes(n, k, linear::int8_cb4::Epilogue::plain);
+            DeviceBuf<std::byte> scratch(scratch_n);
+            mem.poison(0xFF, stream);
+            y_d.poison_nan(stream);
+            const linear::Coded c = linear::quantize(fmt, path, input, x_d.ptr, m, k, mem.ptr, stream);
+            linear::multiply(fmt, path, c, w, y_d.ptr, stream, scratch.ptr, scratch.count);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            check_out(y_d.download(stream), ref, 0.03, 0.03, cell);
+            ++cells_checked;
           } else if (fmt == linear::Format::int4) {
             if (!can_run_gemm) continue;
             const Int4HostWeight hw = test_gpu::make_int4_weight(rng, n, k, 32, 256, true, false);
@@ -801,6 +851,41 @@ void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng
         y_d.poison_nan(stream);
         const linear::Weight w{.codes = wc.ptr, .scale = ws.ptr, .rows = n, .cols = k};
         linear::multiply(fmt, path, c, w, y_d.ptr, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check_out(y_d.download(stream), ref, 0.03, 0.03, fp_tag + "/quantize_norm");
+        ++cells_checked;
+      } else if (fmt == linear::Format::int8_cb4) {
+        DeviceBuf<__nv_bfloat16> x_d(x_h);
+        DeviceBuf<std::uint8_t> mem(linear::int8::coded_bytes(linear::Input::plain, m, k));
+        const linear::Coded c = linear::quantize_norm(fmt, path, norm_cfg, x_d.ptr, 0, m, k, mem.ptr, stream);
+        std::vector<std::uint8_t> packed(sz(n, k / 2), 0x99);
+        std::vector<std::uint8_t> rel(sz(n, k / 16), 0x38);
+        std::vector<float> channel(sz(n), 0.03125f);
+        std::vector<std::int8_t> codes(sz(n, k), 1);
+        std::vector<double> ref(sz(m, n), 0.0);
+        for (int mi = 0; mi < m; ++mi) {
+          const auto x_rot = oracle::rotate(test_gpu::to_f64(x_norm_ref.data() + sz(mi, k), sz(k)));
+          for (int ni = 0; ni < n; ++ni) {
+            double acc = 0.0;
+            for (int col = 0; col < k; ++col) acc += x_rot[sz(col)] * double(codes[sz(ni, k) + sz(col)]);
+            ref[sz(mi, n) + sz(ni)] = acc * double(channel[sz(ni)]);
+          }
+        }
+        DeviceBuf<std::byte> wmem(linear::weight_bytes(linear::Format::int8_cb4, n, k));
+        linear::Weight w = linear::int8_cb4::place(wmem.ptr, n, k);
+        w.asym = linear::AsymMode::chunk;
+        std::vector<std::int8_t> lut(256 * 16, 0);
+        lut[0x38 * 16 + 9] = 1;
+        CUDA_CHECK(cudaMemcpy(w.codes, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(const_cast<std::uint8_t*>(w.block_scale), rel.data(), rel.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(w.scale, channel.data(), channel.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(const_cast<std::int8_t*>(w.codebook_lut), lut.data(), lut.size() * sizeof(std::int8_t),
+                              cudaMemcpyHostToDevice));
+        DeviceBuf<__nv_bfloat16> y_d(sz(m, n));
+        const std::size_t scratch_n = linear::int8_cb4::scratch_bytes(n, k, linear::int8_cb4::Epilogue::plain);
+        DeviceBuf<std::byte> scratch(scratch_n);
+        y_d.poison_nan(stream);
+        linear::multiply(fmt, path, c, w, y_d.ptr, stream, scratch.ptr, scratch.count);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         check_out(y_d.download(stream), ref, 0.03, 0.03, fp_tag + "/quantize_norm");
         ++cells_checked;

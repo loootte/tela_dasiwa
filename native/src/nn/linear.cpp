@@ -62,7 +62,8 @@ void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& 
                                            hooks.tap_slot);
     detail::finish_linear_out(lin, c, call.out_mode, in.coded, in.plain, linear::Input::plain, br_ws,
                               call.y_out, {}, call.gate_out, y_tmp, fuse_gate, hooks.post,
-                              hooks.post_ctx, hooks.post_begin, hooks.post_end, local, global_r0, n, cb4.data);
+                              hooks.post_ctx, hooks.post_begin, hooks.post_end, local, global_r0, n, cb4.data,
+                              cb4.bytes);
   }
 }
 
@@ -172,7 +173,7 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
                        Tensor<__nv_bfloat16> y_out, Tensor<__nv_bfloat16> h_out,
                        const Gate* gate_out, Tensor<__nv_bfloat16> y_tmp, bool fuse_gate,
                        PostChunkFn post, void* post_ctx, int post_begin, int post_end, int local,
-                       int global_r0, int n, void* cb4_scratch) {
+                       int global_r0, int n, void* cb4_scratch, std::size_t cb4_scratch_bytes) {
   auto run_branch = [&](Tensor<__nv_bfloat16> dst, const Gate* cg) {
     if (!lin.has_branch()) return;
     if (!plain.has_data())
@@ -187,10 +188,10 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
   if (out_mode == OutMode::add_gate) {
     const Gate cg = gate_out->slice(local, n);
     if (fuse_gate) {
-      linear::multiply_gate(lin.format, lin.path, coded, lin.w, cg.raw(), c.stream, cb4_scratch);
+      linear::multiply_gate(lin.format, lin.path, coded, lin.w, cg.raw(), c.stream, cb4_scratch, cb4_scratch_bytes);
       run_branch({}, &cg);
     } else {
-      linear::multiply(lin.format, lin.path, coded, lin.w, y_tmp.data, c.stream, cb4_scratch);
+      linear::multiply(lin.format, lin.path, coded, lin.w, y_tmp.data, c.stream, cb4_scratch, cb4_scratch_bytes);
       run_branch(y_tmp, nullptr);
       add_gated(c, cg, y_tmp);
     }
@@ -202,7 +203,7 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
     return;
   }
   Tensor<__nv_bfloat16> dst = (out_mode == OutMode::write_y) ? y_out.slice(local, n) : y_tmp;
-  linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream, cb4_scratch);
+  linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream, cb4_scratch, cb4_scratch_bytes);
   run_branch(dst, nullptr);
   emit_post(post, post_ctx, post_begin, post_end, global_r0, n, dst, nullptr, plain, in_kind, c.stream);
   if (out_mode == OutMode::add_h) add_inplace(c, h_out.slice(global_r0, n), y_tmp);
@@ -390,7 +391,8 @@ void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y
   auto cb4 = c.alloc_ws(detail::cb4_scratch_bytes(*this, linear::int8_cb4::Epilogue::plain));
   if (c.is_measuring()) return;
   detail::finish_linear_out(*this, c, detail::OutMode::write_y, x.view(), x.plain, x.plain_kind,
-                            br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows, cb4.data);
+                            br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows, cb4.data,
+                            cb4.bytes);
 }
 
 }

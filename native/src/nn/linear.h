@@ -113,10 +113,13 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
                        Tensor<__nv_bfloat16> y_out, Tensor<__nv_bfloat16> h_out,
                        const Gate* gate_out, Tensor<__nv_bfloat16> y_tmp, bool fuse_gate,
                        PostChunkFn post, void* post_ctx, int post_begin, int post_end, int local,
-                       int global_r0, int n, void* cb4_scratch);
+                       int global_r0, int n, void* cb4_scratch, std::size_t cb4_scratch_bytes);
 
 inline std::size_t cb4_scratch_bytes(const Linear& lin, linear::int8_cb4::Epilogue epilogue) {
   if (lin.format != linear::Format::int8_cb4 || lin.w.rows <= 0 || lin.w.cols <= 0) return 0;
+  if (epilogue == linear::int8_cb4::Epilogue::plain && lin.w.asym == linear::AsymMode::fused &&
+      (lin.w.cols % 128) == 0)
+    return 0;
   return linear::int8_cb4::scratch_bytes(lin.w.rows, lin.w.cols, epilogue);
 }
 }

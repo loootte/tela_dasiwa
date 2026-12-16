@@ -1,7 +1,6 @@
 #include "kernels/linear/linear.h"
 
 #include "core/math.h"
-#include "core/parse.h"
 #include "kernels/linear/asym_w4a8.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/nvfp4_format.h"
@@ -9,7 +8,6 @@
 
 #include <algorithm>
 #include <stdexcept>
-#include <string>
 
 namespace tela::linear {
 namespace {
@@ -137,11 +135,11 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
 }
 
 void multiply(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
-              void* scratch) {
+              void* scratch, std::size_t scratch_bytes) {
   switch (kind_of(format, path)) {
     case Kind::bf16: return bf16::multiply(x, w, y, stream);
     case Kind::int8: return int8::multiply(x, w, y, stream);
-    case Kind::int8_cb4: return int8_cb4::multiply(x, w, y, stream, scratch);
+    case Kind::int8_cb4: return int8_cb4::multiply(x, w, y, stream, scratch, scratch_bytes);
     case Kind::int4: return int4::multiply(x, w, y, stream);
     case Kind::w4a8: return w4a8::multiply(x, w, y, stream);
     case Kind::nvfp4: return nvfp4::multiply(x, w, y, stream, path);
@@ -149,11 +147,11 @@ void multiply(Format format, Path path, const Coded& x, const Weight& w, __nv_bf
 }
 
 void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream,
-                   void* scratch) {
+                   void* scratch, std::size_t scratch_bytes) {
   switch (kind_of(format, path)) {
     case Kind::bf16: throw std::invalid_argument("bf16 multiply_gate is not supported: use multiply then norm::gate");
     case Kind::int8: return int8::multiply_gate(x, w, gate, stream);
-    case Kind::int8_cb4: return int8_cb4::multiply_gate(x, w, gate, stream, scratch);
+    case Kind::int8_cb4: return int8_cb4::multiply_gate(x, w, gate, stream, scratch, scratch_bytes);
     case Kind::int4: return int4::multiply_gate(x, w, gate, stream);
     case Kind::w4a8: return w4a8::multiply_gate(x, w, gate, stream);
     case Kind::nvfp4: return nvfp4::multiply_gate(x, w, gate, stream, path);
@@ -161,11 +159,11 @@ void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, co
 }
 
 void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
-                     void* scratch) {
+                     void* scratch, std::size_t scratch_bytes) {
   switch (kind_of(format, path)) {
     case Kind::bf16: throw std::invalid_argument("bf16 multiply_swiglu is not supported: use multiply then quantize(swiglu)");
     case Kind::int8: return int8::multiply_swiglu(x, w, y, stream);
-    case Kind::int8_cb4: return int8_cb4::multiply_swiglu(x, w, y, stream, scratch);
+    case Kind::int8_cb4: return int8_cb4::multiply_swiglu(x, w, y, stream, scratch, scratch_bytes);
     case Kind::int4: return int4::multiply_swiglu(x, w, y, stream);
     case Kind::w4a8: return w4a8::multiply_swiglu(x, w, y, stream);
     case Kind::nvfp4: return nvfp4::multiply_swiglu(x, w, y, stream, path);
@@ -225,27 +223,6 @@ void dequantize_weight(Format format, const Weight& w, float* out, cudaStream_t 
     case Format::int4: throw std::invalid_argument("int4 dequantize_weight is not supported");
     case Format::nvfp4: return nvfp4::dequantize_weight(w, out, stream);
   }
-}
-
-AsymMode parse_asym_mode(std::string_view text) {
-  const std::string low = parse::ascii_lower(text);
-  std::string_view s = low;
-  constexpr std::string_view k_prefix = "asym_w4a8:";
-  if (s.starts_with(k_prefix)) s.remove_prefix(k_prefix.size());
-  if (s == "int8" || s == "phase1" || s == "cb4-int8") return AsymMode::int8;
-  if (s == "chunk" || s == "2a" || s == "cb4-chunk") return AsymMode::chunk;
-  if (s == "fused" || s == "2b" || s == "packed" || s == "cb4") return AsymMode::fused;
-  throw std::invalid_argument("--quant dit=asym_w4a8:<mode> must be int8, chunk, or fused; got '" + std::string(text) +
-                              "'");
-}
-
-const char* asym_mode_name(AsymMode mode) noexcept {
-  switch (mode) {
-    case AsymMode::int8: return "int8";
-    case AsymMode::chunk: return "chunk";
-    case AsymMode::fused: return "fused";
-  }
-  return "int8";
 }
 
 namespace int8_cb4 {

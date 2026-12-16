@@ -304,6 +304,7 @@ tela_apply_warnings(tela_engine_util)
 
 add_library(tela_h3_dit STATIC
   src/models/h3/adaln_prune.cpp
+  src/models/h3/asym.cpp
   src/models/h3/controlnet.cpp
   src/models/h3/layout.cpp
   src/models/h3/lora_policy.cpp
@@ -732,7 +733,7 @@ if(TELA_TESTS)
   tela_add_test(cpu regressions_v0518 tests/cpu/regressions_v0518.cpp tela_qwen3vl tela_cli_support)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/convrot_quant_ssot.cpp tela_common)
-  tela_add_test(cpu asym_w4a8_decode tests/cpu/asym_w4a8_decode.cpp tela_common)
+  tela_add_test(cpu asym_w4a8_decode tests/cpu/asym_w4a8_decode.cpp tela_h3_dit)
   tela_add_test(cpu seedvr2_probe_and_validation tests/cpu/seedvr2_probe_and_validation.cpp tela_seedvr2)
   tela_add_test(cpu seedvr2_window_and_chunk tests/cpu/seedvr2_window_and_chunk.cpp tela_seedvr2)
   tela_add_test(cpu relayvsr_probe_and_validation tests/cpu/relayvsr_probe_and_validation.cpp tela_relayvsr)
