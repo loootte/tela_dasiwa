@@ -16,6 +16,8 @@
 
 namespace {
 
+namespace fs = std::filesystem;
+
 using check::error_of;
 using check::require;
 using tela::test::asym_w4a8::View;
@@ -120,7 +122,6 @@ void test_convrot_matches_hadamard() {
 }
 
 void test_metadata_roundtrip() {
-  namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / ("tela_asym_w4a8_" + std::to_string(tela::os::process_id()));
   fs::create_directories(dir);
   const fs::path path = dir / "layer.safetensors";
