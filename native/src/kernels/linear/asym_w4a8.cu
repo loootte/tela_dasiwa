@@ -3,7 +3,6 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/linear/asym_w4a8_common.cuh"
 #include "kernels/linear/w4a8_signmag_common.cuh"
@@ -150,13 +149,14 @@ void check_packed(const Coded& x, const Weight& w, const void* y, const char* wh
     throw std::invalid_argument(std::string(what) + ": activation codes must be non-null and 16-byte aligned");
 }
 
-void multiply_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, void* scratch, cudaStream_t stream) {
+void multiply_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, void* scratch, std::size_t scratch_bytes,
+                      cudaStream_t stream) {
   check_packed(x, w, y, "int8_cb4 multiply");
   if (x.rows == 0) return;
   const int nc = chunk_of(w.rows);
+  if (nc <= 0) throw std::invalid_argument("int8_cb4 multiply: N chunk is zero");
   const int mc_cap = k_m_chunk;
-  const std::size_t need = scratch_bytes(w.rows, w.cols, Epilogue::plain);
-  const Parts ws = split_workspace(scratch, need, static_cast<std::size_t>(nc) * w.cols, 0,
+  const Parts ws = split_workspace(scratch, scratch_bytes, static_cast<std::size_t>(nc) * w.cols, 0,
                                    static_cast<std::size_t>(mc_cap) * nc);
   for (int m0 = 0; m0 < x.rows; m0 += mc_cap) {
     const int mc = std::min(mc_cap, x.rows - m0);
@@ -171,7 +171,8 @@ void multiply_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, void* s
   }
 }
 
-void multiply_swiglu_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, void* scratch, cudaStream_t stream) {
+void multiply_swiglu_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, void* scratch,
+                             std::size_t scratch_bytes, cudaStream_t stream) {
   check_packed(x, w, y, "int8_cb4 multiply_swiglu");
   if (w.rows % 2 != 0) throw std::invalid_argument("int8_cb4 multiply_swiglu: weight rows must be even");
   if (x.rows == 0) return;
@@ -179,8 +180,7 @@ void multiply_swiglu_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, 
   const int hc = chunk_of(half);
   if (hc <= 0 || (hc * 2) % 256 != 0)
     throw std::invalid_argument("int8_cb4 multiply_swiglu: hidden width must be a multiple of 128");
-  const std::size_t need = scratch_bytes(w.rows, w.cols, Epilogue::swiglu);
-  const Parts ws = split_workspace(scratch, need, static_cast<std::size_t>(hc) * 2 * w.cols,
+  const Parts ws = split_workspace(scratch, scratch_bytes, static_cast<std::size_t>(hc) * 2 * w.cols,
                                    static_cast<std::size_t>(hc) * 2, static_cast<std::size_t>(k_m_chunk) * hc);
   for (int m0 = 0; m0 < x.rows; m0 += k_m_chunk) {
     const int mc = std::min(k_m_chunk, x.rows - m0);
@@ -254,26 +254,23 @@ __global__ void __launch_bounds__(k_nt, 2) cb4_gemm_kernel(const GemmParams g) {
     for (int i = 0; i < k_tm / 32; ++i) {
       const int r = a_r0 + 32 * i;
       const int gr = m0 + r;
-      const int safe_r = gr < g.m ? gr : (g.m - 1);
+      const int src_r = gr < g.m ? gr : (g.m - 1);
       const std::uint32_t dst = a_base + static_cast<std::uint32_t>(2 * swizzle_chunk<8>(r, a_ch));
-      cp_async16(dst, g.q_a + static_cast<std::size_t>(safe_r) * g.k + ks * k_bk + a_ch * 16, gr < g.m ? 16 : 0);
+      cp_async16(dst, g.q_a + static_cast<std::size_t>(src_r) * g.k + ks * k_bk + a_ch * 16, 16);
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int r = w_r0 + 64 * i;
       const int gn = n0 + r;
-      const int safe_n = gn < g.n ? gn : (g.n - 1);
+      const int src_n = gn < g.n ? gn : (g.n - 1);
       cp_async16(w_slot + r * k_wstride + w_ch * 16,
-                 g.packed + static_cast<std::size_t>(safe_n) * code_row_bytes + ks * 64 + w_ch * 16,
-                 gn < g.n ? 16 : 0);
+                 g.packed + static_cast<std::size_t>(src_n) * code_row_bytes + ks * 64 + w_ch * 16, 16);
     }
     if (tid < k_tn) {
       std::uint8_t* gs_dst = w_slot + tid * k_wstride + 64;
-      if (n0 + tid < g.n) {
-        cp_async8(gs_dst, g.group_scale + static_cast<std::size_t>(n0 + tid) * gs_row_bytes + ks * 8);
-      } else {
-        *reinterpret_cast<uint2*>(gs_dst) = make_uint2(0u, 0u);
-      }
+      const int gn = n0 + tid;
+      const int src_n = gn < g.n ? gn : (g.n - 1);
+      cp_async8(gs_dst, g.group_scale + static_cast<std::size_t>(src_n) * gs_row_bytes + ks * 8);
     }
   };
 
@@ -362,8 +359,8 @@ __global__ void __launch_bounds__(k_nt, 2) cb4_gemm_kernel(const GemmParams g) {
   }
 }
 
-bool fused_shape(const Weight& w) {
-  return w.asym == AsymMode::fused && device_cc() >= 80 && w.cols > 0 && (w.cols % 128) == 0;
+bool fused_shape(const Weight& w) noexcept {
+  return w.asym == AsymMode::fused && w.cols > 0 && (w.cols % 128) == 0;
 }
 
 void multiply_fused(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
@@ -392,25 +389,26 @@ void multiply_fused(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStrea
 
 }
 
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch) {
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch,
+              std::size_t scratch_bytes) {
   if (fused_shape(w)) return multiply_fused(x, w, y, stream);
-  if (w.asym == AsymMode::fused)
-    perf::state().note("asym_w4a8_fused", "chunked_int8");
-  multiply_chunked(x, w, y, scratch, stream);
+  if (w.asym == AsymMode::fused) perf::state().note("asym_w4a8_fused", "chunked_int8");
+  multiply_chunked(x, w, y, scratch, scratch_bytes, stream);
 }
 
-void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, void* scratch) {
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, void* scratch,
+                   std::size_t scratch_bytes) {
   check_packed(x, w, gate.h, "int8_cb4 multiply_gate");
   if (x.rows == 0) return;
-  const std::size_t need = scratch_bytes(w.rows, w.cols, Epilogue::gate);
-  const Parts ws = split_workspace(scratch, need, static_cast<std::size_t>(w.rows) * w.cols, 0, 0);
+  const Parts ws = split_workspace(scratch, scratch_bytes, static_cast<std::size_t>(w.rows) * w.cols, 0, 0);
   launch_decode(w, 0, w.rows, ws.codes, stream);
   const Weight w8 = int8_view(ws.codes, w.scale, w.bias, w.rows, w.cols);
   int8::multiply_gate(x, w8, gate, stream);
 }
 
-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch) {
-  multiply_swiglu_chunked(x, w, y, scratch, stream);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch,
+                     std::size_t scratch_bytes) {
+  multiply_swiglu_chunked(x, w, y, scratch, scratch_bytes, stream);
 }
 
 }

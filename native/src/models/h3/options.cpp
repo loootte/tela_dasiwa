@@ -1041,7 +1041,6 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   opts.is_oneshot = common.is_oneshot;
-  if (!opts.has_explicit_asym) opts.overrides.asym = common.overrides.asym;
   check_spectral(opts);
   return opts;
 }

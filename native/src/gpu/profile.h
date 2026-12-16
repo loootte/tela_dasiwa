@@ -42,7 +42,6 @@ struct Precision {
   linear::Path linear;
   attn::Path dense;
   attn::Path sparse;
-  linear::AsymMode asym = linear::AsymMode::int8;
 };
 std::string name(const Precision& precision);
 
@@ -51,7 +50,6 @@ struct Overrides {
   std::optional<linear::Path> linear;
   std::optional<attn::Path> dense, sparse;
   std::optional<Residency> residency;
-  std::optional<linear::AsymMode> asym;
 };
 
 struct Profile {

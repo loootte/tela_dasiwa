@@ -8,6 +8,7 @@
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
 #include "models/h3/adaln_prune.h"
+#include "models/h3/asym.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -25,10 +26,6 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
-
-namespace tela::quant {
-struct AsymCatalog;
-}
 
 namespace tela::model::detail {
 
@@ -50,7 +47,6 @@ struct Load {
   mutable std::size_t overlay_hits = 0;
   float* values = nullptr;
   void* stage = nullptr;
-  linear::AsymMode asym = linear::AsymMode::int8;
   int cc = 0;
   void* factors = nullptr;
   void* fold_scratch = nullptr;
@@ -66,7 +62,7 @@ struct Load {
   std::size_t block_stage_bytes = 0;
   bool block_borrow = false;
   bool block_spill = false;
-  mutable std::unordered_map<const Safetensors*, std::shared_ptr<const quant::AsymCatalog>> asym_catalogs;
+  mutable std::unordered_map<const Safetensors*, std::shared_ptr<const AsymCatalog>> asym_catalogs;
 
   void* alloc(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> mapping = {},
               std::size_t file_offset = 0) const {

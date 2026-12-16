@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -109,6 +110,8 @@ void check_ulps(const std::vector<__nv_bfloat16>& got, const std::vector<__nv_bf
 
 void run_multiply(AsymMode mode, int m, int n, int k, bool saturate, const std::vector<float>* bias, const char* tag,
                   int ulp_limit) {
+  std::fprintf(stderr, "kernels_asym_w4a8 %s\n", tag);
+  std::fflush(stderr);
   require(k % 128 == 0 && n > 0 && m > 0, "shape");
   Rng rng(0xA5A5u + static_cast<std::uint64_t>(m * 131u + n * 17u + k + (saturate ? 9u : 0u)));
   const Packed packed = make_packed(n, k, rng, saturate);
@@ -135,7 +138,7 @@ void run_multiply(AsymMode mode, int m, int n, int k, bool saturate, const std::
   const std::size_t scratch_n = tela::linear::int8_cb4::scratch_bytes(n, k, tela::linear::int8_cb4::Epilogue::plain);
   DeviceBuf<std::byte> scratch(scratch_n);
   tela::linear::Coded coded{dx.ptr, ds.ptr, m, k};
-  tela::linear::int8_cb4::multiply(coded, packed_w.weight, got.ptr, 0, scratch.ptr);
+  tela::linear::int8_cb4::multiply(coded, packed_w.weight, got.ptr, 0, scratch.ptr, scratch.count);
   tela::linear::int8::multiply(coded, int8_w.weight, ref.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   check_ulps(got.download(), ref.download(), ulp_limit, tag);
@@ -161,7 +164,7 @@ void test_gate_swiglu_and_slice() {
   const tela::linear::Gate g_cb4{h_cb4.ptr, table_dev.ptr, 128, nullptr, 0, 0, nullptr};
   const tela::linear::Gate g_int8{h_int8.ptr, table_dev.ptr, 128, nullptr, 0, 0, nullptr};
   DeviceBuf<std::byte> scratch(tela::linear::int8_cb4::scratch_bytes(128, k, tela::linear::int8_cb4::Epilogue::gate));
-  tela::linear::int8_cb4::multiply_gate(coded, gate_w.weight, g_cb4, 0, scratch.ptr);
+  tela::linear::int8_cb4::multiply_gate(coded, gate_w.weight, g_cb4, 0, scratch.ptr, scratch.count);
   tela::linear::int8::multiply_gate(coded, gate_i8.weight, g_int8, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   check_ulps(h_cb4.download(), h_int8.download(), 0, "multiply_gate");
@@ -173,7 +176,7 @@ void test_gate_swiglu_and_slice() {
   DeviceBuf<__nv_bfloat16> y_cb4(static_cast<std::size_t>(m) * (hidden / 2));
   DeviceBuf<__nv_bfloat16> y_int8(static_cast<std::size_t>(m) * (hidden / 2));
   DeviceBuf<std::byte> sw_scratch(tela::linear::int8_cb4::scratch_bytes(hidden, k, tela::linear::int8_cb4::Epilogue::swiglu));
-  tela::linear::int8_cb4::multiply_swiglu(coded, sw_w.weight, y_cb4.ptr, 0, sw_scratch.ptr);
+  tela::linear::int8_cb4::multiply_swiglu(coded, sw_w.weight, y_cb4.ptr, 0, sw_scratch.ptr, sw_scratch.count);
   tela::linear::int8::multiply_swiglu(coded, sw_i8.weight, y_int8.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   check_ulps(y_cb4.download(), y_int8.download(), 0, "multiply_swiglu");
@@ -186,41 +189,50 @@ void test_gate_swiglu_and_slice() {
   require(slice.block_scale > wide.weight.block_scale, "s_rel moves with the row");
   tela::linear::Weight bad = sw_w.weight;
   bad.codes = static_cast<std::byte*>(bad.codes) + 1;
-  require(!error_of([&] { tela::linear::int8_cb4::multiply(coded, bad, y_cb4.ptr, 0, sw_scratch.ptr); }).empty(),
+  require(!error_of([&] { tela::linear::int8_cb4::multiply(coded, bad, y_cb4.ptr, 0, sw_scratch.ptr, sw_scratch.count); }).empty(),
           "misaligned codes are rejected");
-  require(!error_of([&] { tela::linear::int8_cb4::multiply(coded, sw_w.weight, y_cb4.ptr, 0, nullptr); }).empty(),
+  require(!error_of([&] { tela::linear::int8_cb4::multiply(coded, sw_w.weight, y_cb4.ptr, 0, nullptr, 0); }).empty(),
           "chunked multiply rejects a null scratch");
+  DeviceBuf<std::byte> short_scratch(16);
+  require(!error_of([&] {
+            tela::linear::int8_cb4::multiply(coded, sw_w.weight, y_cb4.ptr, 0, short_scratch.ptr, short_scratch.count);
+          }).empty(),
+          "chunked multiply rejects a scratch shorter than the caller reserved");
 }
 
-void test_graph_replay() {
+void test_graph_replay(AsymMode mode, const char* tag) {
+  std::fprintf(stderr, "kernels_asym_w4a8 %s\n", tag);
+  std::fflush(stderr);
   constexpr int m = 7;
   constexpr int n = 128;
   constexpr int k = 128;
-  Rng rng(0x6Cu);
+  Rng rng(mode == AsymMode::fused ? 0x6Du : 0x6Cu);
   const Packed packed = make_packed(n, k, rng, false);
-  DeviceWeight w = upload_packed(packed, n, k, AsymMode::chunk);
+  DeviceWeight w = upload_packed(packed, n, k, mode);
   std::vector<std::int8_t> x(static_cast<std::size_t>(m) * k, 4);
   std::vector<float> xs(m, 0.03f);
   DeviceBuf<std::int8_t> dx(x);
   DeviceBuf<float> ds(xs);
   DeviceBuf<__nv_bfloat16> y(static_cast<std::size_t>(m) * n);
-  DeviceBuf<std::byte> scratch(tela::linear::int8_cb4::scratch_bytes(n, k, tela::linear::int8_cb4::Epilogue::plain));
+  const std::size_t scratch_n =
+      mode == AsymMode::fused ? 0 : tela::linear::int8_cb4::scratch_bytes(n, k, tela::linear::int8_cb4::Epilogue::plain);
+  DeviceBuf<std::byte> scratch(scratch_n);
   tela::linear::Coded coded{dx.ptr, ds.ptr, m, k};
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  tela::linear::int8_cb4::multiply(coded, w.weight, y.ptr, stream, scratch.ptr);
+  tela::linear::int8_cb4::multiply(coded, w.weight, y.ptr, stream, scratch.ptr, scratch.count);
   CUDA_CHECK(cudaStreamSynchronize(stream));
   const std::vector<__nv_bfloat16> eager = y.download();
   cudaGraph_t graph = nullptr;
   CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-  tela::linear::int8_cb4::multiply(coded, w.weight, y.ptr, stream, scratch.ptr);
+  tela::linear::int8_cb4::multiply(coded, w.weight, y.ptr, stream, scratch.ptr, scratch.count);
   CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
   cudaGraphExec_t exec = nullptr;
   CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
   y.zero(stream);
   CUDA_CHECK(cudaGraphLaunch(exec, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  check_ulps(y.download(), eager, 0, "cuda graph replay");
+  check_ulps(y.download(), eager, 0, tag);
   CUDA_CHECK(cudaGraphExecDestroy(exec));
   CUDA_CHECK(cudaGraphDestroy(graph));
   CUDA_CHECK(cudaStreamDestroy(stream));
@@ -230,10 +242,16 @@ void test_graph_replay() {
 
 int main() {
   return test_gpu::run("kernels_asym_w4a8", [] {
+    // Chunked decode feeds the same INT8 GEMM as the reference, so the BF16 values match to 0 ULP.
+    // Fused dequantizes the int32 product with a separate FP32 scale multiply and bias add, while
+    // the INT8 GEMM epilogue rounds that product inside its own store. That is a different BF16
+    // rounding of the same integer result, so fused allows 2 ULPs.
     run_multiply(AsymMode::chunk, 1, 128, 128, false, nullptr, "chunk M=1", 0);
     run_multiply(AsymMode::chunk, 7, 256, 256, false, nullptr, "chunk M=7", 0);
     run_multiply(AsymMode::chunk, 33, 384, 256, false, nullptr, "chunk partial tile", 0);
-    run_multiply(AsymMode::chunk, 4100, 128, 128, false, nullptr, "chunk M>4096", 0);
+    run_multiply(AsymMode::chunk, 4097, 128, 128, false, nullptr, "chunk M>4096", 0);
+    run_multiply(AsymMode::chunk, 2, 12288, 4096, false, nullptr, "chunk H3 N=12288 K=4096", 0);
+    run_multiply(AsymMode::chunk, 2, 16384, 4096, false, nullptr, "chunk H3 N=16384 K=4096", 0);
     run_multiply(AsymMode::chunk, 3, 128, 128, true, nullptr, "chunk +/-127", 0);
     const std::vector<float> bias(128, 0.25f);
     run_multiply(AsymMode::chunk, 5, 128, 128, false, &bias, "chunk bias", 0);
@@ -241,11 +259,16 @@ int main() {
       run_multiply(AsymMode::fused, 1, 128, 128, false, nullptr, "fused M=1", 2);
       run_multiply(AsymMode::fused, 7, 256, 256, false, nullptr, "fused M=7", 2);
       run_multiply(AsymMode::fused, 40, 384, 256, false, nullptr, "fused partial tile", 2);
-      run_multiply(AsymMode::fused, 4100, 128, 128, false, nullptr, "fused M>4096", 2);
+      run_multiply(AsymMode::fused, 65, 128, 128, false, nullptr, "fused second M tile", 2);
+      run_multiply(AsymMode::fused, 2, 12288, 4096, false, nullptr, "fused H3 N=12288 K=4096", 2);
+      run_multiply(AsymMode::fused, 2, 16384, 4096, false, nullptr, "fused H3 N=16384 K=4096", 2);
       run_multiply(AsymMode::fused, 3, 128, 128, true, nullptr, "fused +/-127", 2);
+      const std::vector<float> fused_bias(16384, 0.25f);
+      run_multiply(AsymMode::fused, 2, 16384, 4096, false, &fused_bias, "fused H3 bias", 2);
       run_multiply(AsymMode::fused, 5, 128, 128, false, &bias, "fused bias", 2);
     }
     test_gate_swiglu_and_slice();
-    test_graph_replay();
+    test_graph_replay(AsymMode::chunk, "cuda graph replay chunk");
+    if (tela::kernels::device_cc() >= 80) test_graph_replay(AsymMode::fused, "cuda graph replay fused");
   });
 }

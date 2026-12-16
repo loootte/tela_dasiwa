@@ -40,11 +40,8 @@ T choose(const char* key, const std::optional<T>& override_, T fallback, const F
 }
 
 std::string name(const Precision& p) {
-  std::string out = std::string(label(p.weights)) + "." + std::string(label(p.linear)) + "." +
-                    std::string(label(p.dense)) + "." + std::string(label(p.sparse));
-  if (p.asym == linear::AsymMode::chunk) out += "+cb4-chunk";
-  else if (p.asym == linear::AsymMode::fused) out += "+cb4-fused";
-  return out;
+  return std::string(label(p.weights)) + "." + std::string(label(p.linear)) + "." + std::string(label(p.dense)) + "." +
+         std::string(label(p.sparse));
 }
 
 Facts read(int device) {
@@ -107,7 +104,6 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
   }
   p.dense = choose("attn-dense", overrides.dense, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
   p.sparse = choose("attn-sparse", overrides.sparse, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
-  p.asym = overrides.asym.value_or(linear::AsymMode::int8);
   profile.residency = overrides.residency.value_or(Residency::keep);
   return profile;
 }

@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "int8_oracle.h"
+#include "kernels/linear/asym_w4a8.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
@@ -10,6 +11,7 @@
 #include <cuda_bf16.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -40,6 +42,7 @@ struct Entry {
 
 constexpr Entry k_formats[] = {
     {"int8/base", linear::Format::int8, linear::Path::base, 0},
+    {"int8_cb4/base", linear::Format::int8_cb4, linear::Path::base, 0},
     {"int4/base", linear::Format::int4, linear::Path::base, 0},
     {"int4/w4a8", linear::Format::int4, linear::Path::w4a8, 0},
     {"nvfp4/base", linear::Format::nvfp4, linear::Path::base, 0},
@@ -150,6 +153,66 @@ Result verify_int8(linear::Input input, const DeviceBuf<__nv_bfloat16>& x_dev, c
   return {rel_q <= 2.0e-2 && rel_y <= 2.0e-2, false, worst, "quant+gemm"};
 }
 
+Result verify_int8_cb4(linear::Input input, const DeviceBuf<__nv_bfloat16>& x_dev, const std::vector<double>& act_ref,
+                       Rng& rng) {
+  const std::size_t bytes = linear::coded_bytes(linear::Format::int8_cb4, input, k_rows, k_cols, linear::Path::base);
+  DeviceBuf<std::uint8_t> mem(bytes);
+  const linear::Coded coded = linear::quantize(linear::Format::int8_cb4, linear::Path::base, input, x_dev.ptr, k_rows,
+                                               k_cols, mem.ptr, 0);
+  std::vector<std::uint8_t> packed(sz(k_out_rows, k_cols / 2));
+  std::vector<std::uint8_t> rel(sz(k_out_rows, k_cols / 16), 0x38);
+  std::vector<float> channel(sz(k_out_rows));
+  std::vector<std::int8_t> codes(sz(k_out_rows, k_cols));
+  for (int r = 0; r < k_out_rows; ++r) {
+    channel[sz(r)] = static_cast<float>(0.01 + 0.001 * (rng.next() % 9u));
+    for (int col = 0; col < k_cols; col += 2) {
+      const int lo = int(rng.next() % 16u);
+      const int hi = int(rng.next() % 16u);
+      packed[sz(r, k_cols / 2) + sz(col / 2)] = static_cast<std::uint8_t>(lo | (hi << 4));
+      codes[sz(r, k_cols) + sz(col)] = static_cast<std::int8_t>(lo - 8);
+      codes[sz(r, k_cols) + sz(col + 1)] = static_cast<std::int8_t>(hi - 8);
+    }
+  }
+  DeviceBuf<std::byte> wmem(linear::weight_bytes(linear::Format::int8_cb4, k_out_rows, k_cols));
+  linear::Weight w = linear::int8_cb4::place(wmem.ptr, k_out_rows, k_cols);
+  w.asym = linear::AsymMode::chunk;
+  std::vector<std::int8_t> lut(256 * 16, 0);
+  for (int c = 0; c < 16; ++c) lut[0x38 * 16 + c] = static_cast<std::int8_t>(c - 8);
+  CUDA_CHECK(cudaMemcpy(w.codes, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(const_cast<std::uint8_t*>(w.block_scale), rel.data(), rel.size(), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w.scale, channel.data(), channel.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(const_cast<std::int8_t*>(w.codebook_lut), lut.data(), lut.size() * sizeof(std::int8_t),
+                        cudaMemcpyHostToDevice));
+  const std::size_t scratch_n =
+      linear::int8_cb4::scratch_bytes(k_out_rows, k_cols, linear::int8_cb4::Epilogue::plain);
+  DeviceBuf<std::byte> scratch(scratch_n);
+  DeviceBuf<__nv_bfloat16> y_dev(sz(k_rows, k_out_rows));
+  linear::multiply(linear::Format::int8_cb4, linear::Path::base, coded, w, y_dev.ptr, 0, scratch.ptr, scratch.count);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  const auto qx = test_gpu::download_vec<std::int8_t>(coded.codes, sz(k_rows, k_cols));
+  const auto sx = test_gpu::download_vec<float>(coded.scale, sz(k_rows));
+  std::vector<double> deq_x(sz(k_rows, k_cols)), rot_ref(sz(k_rows, k_cols));
+  std::vector<std::vector<double>> act_rows;
+  act_rows.reserve(sz(k_rows));
+  for (int r = 0; r < k_rows; ++r) {
+    std::vector<double> row(act_ref.begin() + std::ptrdiff_t(sz(r, k_cols)),
+                            act_ref.begin() + std::ptrdiff_t(sz(r + 1, k_cols)));
+    const auto rot = oracle::rotate(row);
+    for (int c = 0; c < k_cols; ++c) {
+      const std::size_t idx = sz(r, k_cols) + sz(c);
+      deq_x[idx] = double(qx[idx]) * double(sx[sz(r)]);
+      rot_ref[idx] = rot[sz(c)];
+    }
+    act_rows.push_back(std::move(row));
+  }
+  const double rel_q = test_gpu::rel_l2(deq_x, rot_ref, true);
+  const auto ref = oracle::products(act_rows, codes.data(), channel.data(), k_out_rows, k_cols, {});
+  const double rel_y = test_gpu::rel_l2(y_dev.download(), ref.exact, true);
+  const double worst = std::max(rel_q, rel_y);
+  return {rel_q <= 2.0e-2 && rel_y <= 2.0e-2, false, worst, "quant+cb4"};
+}
+
 Result verify_int4(linear::Path path, linear::Input input, const DeviceBuf<__nv_bfloat16>& x_dev,
                    const std::vector<double>& act_ref, Rng& rng) {
   const Int4HostWeight hw = test_gpu::make_int4_weight(rng, k_out_rows, k_cols, 32, 256, false);
@@ -248,9 +311,9 @@ Result run_cell(const Entry& e, linear::Input input, const DeviceBuf<__nv_bfloat
     switch (e.format) {
       case linear::Format::bf16: return verify_bf16(input, x_dev, act_ref);
       case linear::Format::int8: return verify_int8(input, x_dev, act_ref, rng);
+      case linear::Format::int8_cb4: return verify_int8_cb4(input, x_dev, act_ref, rng);
       case linear::Format::int4: return verify_int4(e.path, input, x_dev, act_ref, rng);
       case linear::Format::nvfp4: return verify_nvfp4(e.path, e.nvfp4_rank, input, x_dev, act_ref, rng);
-      case linear::Format::int8_cb4: return {true, true, 0.0, "covered by asym_w4a8 tests"};
     }
   } catch (const std::invalid_argument& ex) {
     return {true, true, 0.0, std::string("invalid_argument: ") + ex.what()};

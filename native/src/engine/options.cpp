@@ -121,22 +121,9 @@ void apply_quant(Options& opts, std::string_view value) {
   };
 
   if (part == "dit") {
-    const bool asym = type == "asym_w4a8" || type.starts_with("asym_w4a8:") || type == "cb4" || type == "cb4-chunk" ||
-                      type == "cb4-int8";
-    if (asym) {
-      try {
-        opts.overrides.asym = linear::parse_asym_mode(type == "asym_w4a8" ? std::string_view("int8") : std::string_view(type));
-      } catch (const std::invalid_argument& ex) {
-        fail("quant", value, ex.what());
-      }
-      opts.overrides.weights = linear::Format::int8;
-      opts.overrides.linear = linear::Path::base;
-    } else {
-      const auto [fmt, path] = named("quant", value, k_dit, type);
-      opts.overrides.weights = fmt, opts.overrides.linear = path;
-      opts.overrides.asym = linear::AsymMode::int8;
-    }
-    opts.has_explicit_asym = true;
+    const auto [fmt, path] = named("quant", value, k_dit, type);
+    opts.overrides.weights = fmt;
+    opts.overrides.linear = path;
   } else if (part == "attn") {
     opts.overrides.dense = opts.overrides.sparse = named("quant", value, k_attn, type);
   } else if (part == "attn-dense") {
@@ -495,16 +482,6 @@ void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_spill_dir) opts.spill_dir = parse::default_spill_dir();
   if (!opts.has_explicit_gpu_limit) opts.gpu_limit = parse::default_gpu_limit();
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
-  if (!opts.has_explicit_asym) {
-    const std::string env = os::env_var("TELA_ASYM_W4A8");
-    if (!env.empty()) {
-      try {
-        opts.overrides.asym = linear::parse_asym_mode(env);
-      } catch (const std::invalid_argument& ex) {
-        throw std::runtime_error(std::string("TELA_ASYM_W4A8: ") + ex.what());
-      }
-    }
-  }
 }
 
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, RepeatState& seen) {
