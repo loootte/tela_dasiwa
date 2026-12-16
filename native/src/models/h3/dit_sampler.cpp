@@ -15,6 +15,8 @@
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/dit_graph.h"
+#include "models/h3/dit_spectral.h"
+#include "models/common/spectral_kernels.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "plan/cache.h"
 
@@ -118,6 +120,15 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
 }
 
+void rebind_layout(Model& model, const plan::Settings& attention, const layout::Layout& lay, __nv_bfloat16* rope,
+                   plan::Resources& res, void* state, cudaStream_t stream) {
+  Buffers& b = model.buffers;
+  upload(b.positions, lay.positions, stream);
+  embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
+  plan::release_caches(res);
+  plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
+}
+
 }
 
 namespace {
@@ -140,10 +151,6 @@ auto max_over_layouts(const Request& r, bool include_uncond, Fn&& fn) {
     if (r.layout_uncond_no_kf.rows > 0) best = std::max(best, fn(r.layout_uncond_no_kf));
   }
   return best;
-}
-
-bool has_request_cfg(const Request& req) {
-  return req.cfg_scale > 1.0f && !req.text_uncond.empty() && req.layout_uncond.rows > 0;
 }
 
 plan::Settings apply_skip_reuse(const plan::Settings& attention, bool skip_reuse) {
@@ -390,7 +397,7 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
 
 std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attention,
                            std::span<const EvalPoint> evals, std::size_t floats) {
-  if (!has_request_cfg(request)) return 0;
+  if (!request.has_cfg()) return 0;
   Request u_req = request;
   u_req.layout = request.layout_uncond;
   u_req.layout_no_kf = request.layout_uncond_no_kf;
@@ -615,6 +622,7 @@ struct DitShape {
   int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0, audio_head_rows = 0;
   std::size_t floats = 0, video_floats = 0, audio_floats = 0, cond_video = 0, cond_audio = 0;
   bool has_mask = false, has_step_noise = false, has_dyn_layout = false, use_row_mod = false, has_cfg = false;
+  coarse::Footprint spectral;
 };
 
 struct ModeMetrics {
@@ -712,7 +720,8 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   if (request.video_h % 2 || request.video_w % 2)
     throw std::runtime_error("request: the video latent's h and w must be even");
   DitShape s;
-  s.has_cfg = has_request_cfg(request);
+  s.spectral = coarse::footprint(request);
+  s.has_cfg = request.has_cfg();
   s.rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) { return l.rows; });
   s.text = s.has_cfg ? std::max(detail::text_rows(request), int(request.text_uncond.size() / text_dim))
                      : detail::text_rows(request);
@@ -739,6 +748,7 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
     has_video_head_t = has_video_head_t || !mod.video_head_t.empty();
     has_audio_head_t = has_audio_head_t || !mod.audio_head_t.empty();
   }
+  if (s.spectral.active()) s.timesteps = std::max(s.timesteps + 2, coarse::k_min_timesteps);
   s.step_ranges_cap = s.range_count;
   if (s.has_cfg) {
     Request u_req = request;
@@ -794,8 +804,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.text_states, std::size_t(s.text) * text_dim, setup, inputs);
   slots.add(b.cond_video, s.cond_video, setup, head);
   slots.add(b.cond_audio, s.cond_audio, setup, head);
-  slots.add(b.positions, std::size_t(s.rows) * 3, setup, s.has_dyn_layout ? head : setup);
-  slots.add(b.curve_t, std::size_t(s.steps) * s.timesteps, setup, setup);
+  slots.add(b.positions, std::size_t(s.rows) * 3, setup, s.has_dyn_layout || s.spectral.active() ? head : setup);
+  slots.add(b.curve_t, std::size_t(s.steps) * s.timesteps, setup, s.spectral.active() ? head : setup);
   slots.add(b.x, s.floats, setup, head);
   slots.add(b.x_in, s.floats, setup, head);
   slots.add(b.denoised, s.floats, setup, head);
@@ -836,6 +846,15 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
     slots.add(b.qkv_stats, std::size_t(stat_blocks * k_qkv_branches) * attn::chunked::stats_floats_per_slot(heads),
               setup, head);
     slots.add(b.qkv_v_peak_next, std::size_t(heads) * attn::head_dim, attention_in, attend);
+  }
+
+  if (s.spectral.active()) {
+    b.ring_capacity = spectral::ring_capacity(s.spectral.full_h, s.spectral.full_w);
+    slots.add(b.spectral_eps, s.video_floats, setup, head);
+    slots.add(b.spectral_scratch, spectral::kernels::scratch_bytes(s.spectral.slices, s.spectral.full_h, s.spectral.full_w), refiner, refiner);
+    slots.add(b.ring_cross, std::size_t(b.ring_capacity), setup, head);
+    slots.add(b.ring_power, std::size_t(b.ring_capacity), setup, head);
+    slots.add(b.ring_counts, std::size_t(b.ring_capacity), setup, head);
   }
 
   step_cache = {};
@@ -1083,9 +1102,10 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                   model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
 }
 
-void run_denoise_loop(Model& model, const Request& request, const plan::Settings& attention,
+void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention,
                       std::span<const EvalPoint> evals, bool has_cfg, bool has_dwd, CfgState& cfg, Arena& dwd_cap_arena,
                       DwdCapture& dwd_capture, Result& result, const TimerEvents& timer, cudaStream_t stream) {
+  const plan::Settings attention = coarse::stage_attention(request, planned_attention);
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
   if (has_dwd && model.weights.adaln_unpruned)
@@ -1135,16 +1155,21 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
     if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
   }
+  const coarse::Branch main_branch{&request, &request.layout, b.rope, &model.plan, b.plan_state,
+                                     b.ranges, b.range_count, b.row_mod, b.row_mod_stride};
+  const coarse::Branch uncond_branch{&cfg.req, &request.layout_uncond, cfg.rope, &cfg.plan, cfg.plan_state,
+                                       cfg.ranges, cfg.range_count, cfg.row_mod, cfg.row_mod_stride};
+  const std::array<coarse::Branch, 2> branches{main_branch, uncond_branch};
+  coarse::Trace trace(model, request, attention,
+                        std::span<const coarse::Branch>(branches.data(), has_cfg ? 2 : 1), stream);
 
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
+    trace.refresh(ev.step, stream);
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
       auto rebind = [&](const layout::Layout& lay, __nv_bfloat16* rope, plan::Resources& res, void* state) {
-        detail::upload(b.positions, lay.positions, stream);
-        embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
-        plan::release_caches(res);
-        plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
+        detail::rebind_layout(model, attention, lay, rope, res, state, stream);
       };
       if (has_cfg && cfg.req.layout_no_kf.rows > 0)
         rebind(cfg.req.active_layout(ev.sigma), cfg.rope, cfg.plan, cfg.plan_state);
@@ -1161,12 +1186,14 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
       cap_ptr = &dwd_capture;
     }
-    evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream);
+    evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,
+                          trace.view(0));
     const bool slg_now = request.guidance.slg_active(ev.sigma, request.shift_video);
     if (has_cfg) {
       {
         CfgSwapGuard guard(model, cfg);
-        evaluate_with_capture(model, cfg.req, eval_idx, eval_count, ev, attention, b.x_in, cfg.denoised, nullptr, stream);
+        evaluate_with_capture(model, cfg.req, eval_idx, eval_count, ev, attention, b.x_in, cfg.denoised, nullptr, stream,
+                              0, trace.view(1));
       }
       if (request.guidance.needs_cfg()) {
         float* save_dst = (request.guidance.cfg_norm_strength > 0.f || slg_now) ? guidance_saved_cond : nullptr;
@@ -1176,7 +1203,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         if (guidance_saved_cond && slg_now)
           CUDA_CHECK(cudaMemcpyAsync(guidance_saved_cond, b.denoised, floats * sizeof(float),
                                      cudaMemcpyDeviceToDevice, stream));
-        steps::cfg_combine(b.denoised, cfg.denoised, request.cfg_scale, floats, stream);
+        trace.combine_cfg(cfg.denoised, request.cfg_scale, stream);
       }
     } else if (guidance_saved_cond && slg_now) {
       CUDA_CHECK(cudaMemcpyAsync(guidance_saved_cond, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -1210,6 +1237,13 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       steps::linear(b.denoised, b.x, nullptr, nullptr, nullptr, floats, {sc.w0, sc.c_x, 0.f, 0.f, 0.f}, stream);
       eval_model(eval_idx + 1, evals[std::size_t(eval_idx + 1)], b.denoised, !stop_here && step == steps - 1);
       step_sampler_staged(request, b.latents, step, b.denoised, b.res_prev, nullptr, b.x, stream, &noise_stage);
+    } else if (trace.active()) {
+      const float* step_noise = nullptr;
+      if (request.sampler == Sampler::lcm && request.sigmas[std::size_t(step) + 1] > 0.f) {
+        stage_step_noise(request, b.latents, step, stream, &noise_stage);
+        step_noise = b.latents.step_noise;
+      }
+      trace.advance(step, hist, step_noise, stream);
     } else {
       if (!stop_here && step + 1 < run_steps) cache.snapshot(b, stream);
       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
@@ -1218,30 +1252,34 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     cache.consec_skips = 0;
   };
 
-  const bool defer_sync = run_steps > 1 && !cache.active && request.layout_no_kf.rows == 0 && !gpu::is_paced();
+  const bool defer_sync = run_steps > 1 && !cache.active && !trace.active() && request.layout_no_kf.rows == 0 && !gpu::is_paced();
   if (defer_sync) {
-    std::vector<gpu::Event> marks;
-    marks.reserve(std::size_t(run_steps + 1));
-    for (int i = 0; i <= run_steps; ++i) marks.push_back(gpu::Event::create(0));
-    marks[0].record(stream);
+    std::vector<gpu::Event> step_start, step_end;
+    step_start.reserve(std::size_t(run_steps));
+    step_end.reserve(std::size_t(run_steps));
+    for (int i = 0; i < run_steps; ++i) {
+      step_start.push_back(gpu::Event::create(0));
+      step_end.push_back(gpu::Event::create(0));
+    }
     int eval_idx = 0;
     for (int step = 0; step < run_steps; ++step) {
       perf::Range nvtx_step("dit_step");
       const bool sub = has_substep(request.sampler, request.sigmas, step);
+      step_start[std::size_t(step)].record(stream);
       run_one_step(step, eval_idx, sub, false);
+      step_end[std::size_t(step)].record(stream);
       const int done_eval = eval_idx + (sub ? 1 : 0);
       eval_idx += sub ? 2 : 1;
-      marks[std::size_t(step + 1)].record(stream);
       if (model.progress && model.progress->on_step_x0) {
         model.progress->on_step_x0(model.progress->ctx, done_eval, run_eval_count, b.denoised, true,
                                    request.video_t, request.video_h, request.video_w, 0.0, stream);
       }
     }
-    gpu::sync_diagnostic(marks[std::size_t(run_steps)]);
+    gpu::sync_diagnostic(step_end[std::size_t(run_steps - 1)]);
     result.step_ms.reserve(std::size_t(run_steps));
     for (int step = 0; step < run_steps; ++step) {
       float ms = 0.f;
-      CUDA_CHECK(cudaEventElapsedTime(&ms, marks[std::size_t(step)], marks[std::size_t(step + 1)]));
+      CUDA_CHECK(cudaEventElapsedTime(&ms, step_start[std::size_t(step)], step_end[std::size_t(step)]));
       result.step_ms.push_back(double(ms));
     }
     return;
@@ -1252,13 +1290,14 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     perf::Range nvtx_step("dit_step");
     const bool sub = has_substep(request.sampler, request.sigmas, step);
     const bool skip = (step + 1 < run_steps) && cache.should_skip(attention, step, steps);
+    const int eval_h = trace.video_h(request), eval_w = trace.video_w(request);
     result.step_ms.push_back(timer.elapsed_ms(stream, [&] { run_one_step(step, eval_idx, sub, skip); }));
     const int done_eval = eval_idx + (sub ? 1 : 0);
     eval_idx += sub ? 2 : 1;
     cache.finish_snapshot();
     if (model.progress && model.progress->on_step_x0) {
       model.progress->on_step_x0(model.progress->ctx, done_eval, run_eval_count, b.denoised, true,
-                                 request.video_t, request.video_h, request.video_w, result.step_ms.back(), stream);
+                                 request.video_t, eval_h, eval_w, result.step_ms.back(), stream);
     }
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
   }
@@ -1268,15 +1307,18 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
   plan::Settings out = attention;
-  if (request.layout_no_kf.rows > 0) {
-    const bool dropped = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || out.step_cache == plan::StepCache::reuse;
+  const bool spectral_on = request.spectral.active();
+  if (request.layout_no_kf.rows > 0 || spectral_on) {
+    const bool drop_step_cache = out.step_cache == plan::StepCache::reuse ||
+                                 (spectral_on && (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
+    const bool dropped = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || drop_step_cache;
     out.ref_cache = plan::RefCache::off;
     out.ref_cache_mask = 0;
     out.reuse_blocks = 0;
     out.reuse_adaptive = false;
-    if (out.step_cache == plan::StepCache::reuse) out.step_cache = plan::StepCache::off;
+    if (drop_step_cache) out.step_cache = plan::StepCache::off;
     if (log_disable && dropped)
-      perf::state().note("dynamic_layout_cache_disable", "keyframe_until disables ref_cache and reuse");
+      perf::state().note("dynamic_layout_cache_disable", spectral_on ? "spectral_trace disables ref_cache and reuse" : "keyframe_until disables ref_cache and reuse");
   }
   if (stage_count(request.sampler) > 1 &&
       (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor)) {
@@ -1340,7 +1382,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
                                                    model.buffers.skip_reuse);
   const int text = detail::text_rows(request);
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
-  const bool has_cfg = has_request_cfg(request);
+  const bool has_cfg = request.has_cfg();
   const int text_u = has_cfg ? int(request.text_uncond.size() / text_dim) : 0;
   const bool has_dwd = !request.dwd_adapter.empty() && request.stop_after_step == 0;
 

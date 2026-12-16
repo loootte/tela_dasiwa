@@ -80,6 +80,9 @@ void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
 
+void rebind_layout(Model& model, const plan::Settings& attention, const layout::Layout& lay, __nv_bfloat16* rope,
+                   plan::Resources& res, void* state, cudaStream_t stream);
+
 struct StepHistory {
   float* prev = nullptr;
   float* prev2 = nullptr;

@@ -202,6 +202,71 @@ void check_usable_from_free_wddm_clamp() {
   }
 }
 
+void check_wddm_safety_tiers_and_budgets() {
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  constexpr std::size_t k_5_5g = std::size_t(11) << 29;
+  constexpr std::size_t k_9_5g = std::size_t(19) << 29;
+  constexpr std::size_t k_15g = std::size_t(15) << 30;
+
+  require(vram::safety_bytes(0, true) == 448 * MiB, "WDDM tier 0 -> 448 MiB");
+  require(vram::safety_bytes(4 * GiB, true) == 448 * MiB, "WDDM tier 4 GiB -> 448 MiB");
+  require(vram::safety_bytes(k_5_5g - 1, true) == 448 * MiB, "WDDM boundary 5.5 GiB - 1 -> 448 MiB");
+  require(vram::safety_bytes(k_5_5g, true) == 640 * MiB, "WDDM boundary 5.5 GiB -> 640 MiB");
+  require(vram::safety_bytes(8 * GiB, true) == 640 * MiB, "WDDM tier 8 GiB -> 640 MiB");
+  require(vram::safety_bytes(k_9_5g - 1, true) == 640 * MiB, "WDDM boundary 9.5 GiB - 1 -> 640 MiB");
+  require(vram::safety_bytes(k_9_5g, true) == 960 * MiB, "WDDM boundary 9.5 GiB -> 960 MiB");
+  require(vram::safety_bytes(10 * GiB, true) == 960 * MiB, "WDDM tier 10 GiB -> 960 MiB");
+  require(vram::safety_bytes(12 * GiB, true) == 960 * MiB, "WDDM tier 12 GiB -> 960 MiB");
+  require(vram::safety_bytes(k_15g - 1, true) == 960 * MiB, "WDDM boundary 15 GiB - 1 -> 960 MiB");
+  require(vram::safety_bytes(k_15g, true) == 1280 * MiB, "WDDM boundary 15 GiB -> 1280 MiB");
+  require(vram::safety_bytes(16 * GiB, true) == 1280 * MiB, "WDDM tier 16 GiB -> 1280 MiB");
+  require(vram::safety_bytes(24 * GiB, true) == 1280 * MiB, "WDDM tier 24 GiB -> 1280 MiB");
+  require(vram::safety_bytes(k_max, true) == 1280 * MiB, "WDDM tier SIZE_MAX -> 1280 MiB");
+
+  for (std::size_t sz : {4 * GiB, 8 * GiB, 10 * GiB, 12 * GiB, 16 * GiB, 24 * GiB}) {
+    require(vram::safety_bytes(sz, false) == std::clamp(sz / 16, 128 * MiB, 512 * MiB),
+            "Linux/TCC/UMA safety curve unchanged across tiers");
+  }
+
+  require(vram::budget_from_raw(0, true) == 0, "WDDM budget_from_raw(0) saturates to 0");
+  require(vram::budget_from_raw(400 * MiB, true) == 0, "WDDM budget_from_raw below 448 MiB floor saturates to 0");
+  require(vram::budget_from_raw(24 * GiB, true) == 24 * GiB - 1280 * MiB, "WDDM budget_from_raw 24 GiB");
+
+  require(vram::usable_from_free(14500 * MiB, 14500 * MiB, true, 0, 0, 0, true, 16 * GiB) ==
+              14500 * MiB - 1280 * MiB,
+          "WDDM 16 GiB GPU with 14.5 GiB free deducts 16 GiB tier floor (1280 MiB)");
+  require(vram::usable_from_free(9000 * MiB, 8800 * MiB, true, 0, 0, 0, true, 10 * GiB) ==
+              8800 * MiB - 960 * MiB,
+          "WDDM 10 GiB GPU with 8.8 GiB free deducts 10 GiB tier floor (960 MiB)");
+  require(vram::usable_from_free(5200 * MiB, 5000 * MiB, true, 0, 0, 0, true, 6 * GiB) ==
+              5000 * MiB - 640 * MiB,
+          "WDDM 6 GiB GPU with 5.0 GiB free deducts 6 GiB tier floor (640 MiB)");
+  require(vram::usable_from_free(3400 * MiB, 3200 * MiB, true, 0, 0, 0, true, 4 * GiB) ==
+              3200 * MiB - 448 * MiB,
+          "WDDM 4 GiB GPU with 3.2 GiB free deducts 4 GiB tier floor (448 MiB)");
+
+  require(vram::usable_from_free(22 * GiB, 22 * GiB, true, 0, 8 * GiB, 0, true, 24 * GiB) ==
+              8 * GiB - vram::k_ctx_overhead_bytes - 640 * MiB,
+          "24 GiB WDDM GPU with --vram-budget 8gb uses 8 GiB tier floor");
+  require(vram::usable_from_free(22 * GiB, 22 * GiB, true, 0, 1536 * MiB, 0, true, 24 * GiB) ==
+              1536 * MiB - vram::k_ctx_overhead_bytes - 448 * MiB,
+          "24 GiB WDDM GPU with --vram-budget 1.5gb stays positive (638 MiB)");
+  require(vram::usable_from_free(1000 * MiB, 1000 * MiB, true, 0, 8 * GiB, 0, true, 24 * GiB) == 0,
+          "24 GiB WDDM GPU below physical 1280 MiB floor saturates to 0 even with --vram-budget 8gb");
+  require(vram::usable_from_free(22 * GiB, 22 * GiB, true, 0, 128 * MiB, 0, true, 24 * GiB) == 0,
+          "WDDM tiny cap_bytes saturates cleanly to 0");
+  require(vram::usable_from_free(22 * GiB, 22 * GiB, true, 0, 8 * GiB, 10 * GiB, true, 24 * GiB) == 0,
+          "WDDM large fixed_bytes saturates cleanly to 0");
+  require(vram::usable_from_free(k_max, k_max, true, 1 * GiB, k_max, 0, true, k_max) ==
+              k_max - vram::k_ctx_overhead_bytes - 1280 * MiB,
+          "WDDM usable_from_free is overflow-safe at SIZE_MAX");
+
+  if (!tela::os::k_is_windows) {
+    require(!vram::is_wddm_device(0), "is_wddm_device must be false on non-Windows");
+    require(!vram::is_wddm_device(-1), "is_wddm_device(-1) must be false on non-Windows");
+  }
+}
+
 }
 
 int main() {
@@ -215,5 +280,6 @@ int main() {
     check_boundaries_and_tiebreak();
     check_sat_sub_and_budget_from_raw();
     check_usable_from_free_wddm_clamp();
+    check_wddm_safety_tiers_and_budgets();
   });
 }

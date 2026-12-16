@@ -69,6 +69,7 @@ struct ModelSpec {
   bool supports_controlnet = false;
   bool supports_dials = false;
   bool supports_prompt_refs = false;
+  bool supports_spectral_trace = false;
   std::size_t min_vram_bytes = 0;
 };
 
@@ -110,6 +111,14 @@ struct RenderResult {
   std::size_t peak_bytes = 0;
 };
 
+struct PreviewFramesView {
+  const std::uint8_t* rgb = nullptr;
+  int frame_count = 0;
+  int width = 0;
+  int height = 0;
+  float fps = 0.f;
+};
+
 struct Pipeline {
   virtual ~Pipeline() = default;
   virtual ModelSpec spec() const = 0;
@@ -122,6 +131,7 @@ struct Pipeline {
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
   virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
   virtual ResidencyStatus residency_status() const noexcept { return {}; }
+  virtual PreviewFramesView preview_frames() const noexcept { return {}; }
 };
 
 struct Family {

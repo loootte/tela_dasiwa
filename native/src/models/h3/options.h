@@ -11,11 +11,15 @@
 #include "models/qwen3vl/qwen3vl.h"
 #include "plan/plan.h"
 
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace tela::model {
@@ -29,6 +33,10 @@ inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.s
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
+inline constexpr std::string_view k_taeh3_int8_file = "taeh3_decoder_int8.safetensors";
+inline constexpr std::string_view k_taeh3_file = "taeh3.safetensors";
+inline constexpr std::string_view k_taeh3_url =
+    "https://huggingface.co/sfumato-ai/TAEH3/resolve/main/taeh3_decoder_int8.safetensors";
 
 inline constexpr dial::Schema k_h3_dial_schema{
     .hidden = hidden, .model_family = k_dial_family, .shift_names = k_dial_shift_names, .bias_names = k_dial_bias_names};
@@ -118,15 +126,100 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
   return find_default_image_vae(std::span(&root, 1));
 }
 
+class AsyncPreviewFetch {
+ public:
+  AsyncPreviewFetch() = default;
+  ~AsyncPreviewFetch() noexcept { reset(); }
+  AsyncPreviewFetch(const AsyncPreviewFetch&) = delete;
+  AsyncPreviewFetch& operator=(const AsyncPreviewFetch&) = delete;
+  AsyncPreviewFetch(AsyncPreviewFetch&&) = delete;
+  AsyncPreviewFetch& operator=(AsyncPreviewFetch&&) = delete;
+
+  template <class Fn>
+  void start(Fn&& fn) {
+    reset();
+    stop_.store(false, std::memory_order_release);
+    state_.store(State::pending, std::memory_order_release);
+    try {
+      worker_ = std::thread([this, task = std::forward<Fn>(fn)]() mutable {
+        try {
+          result_ = task(stop_);
+          state_.store(result_.empty() ? State::failed : State::ready, std::memory_order_release);
+        } catch (const std::exception& err) {
+          try {
+            error_ = err.what();
+          } catch (...) {}
+          state_.store(State::failed, std::memory_order_release);
+        } catch (...) {
+          try {
+            error_ = "unknown error";
+          } catch (...) {}
+          state_.store(State::failed, std::memory_order_release);
+        }
+      });
+    } catch (...) {
+      state_.store(State::idle, std::memory_order_release);
+      throw;
+    }
+  }
+
+  bool is_active() const noexcept { return state_.load(std::memory_order_acquire) != State::idle; }
+  bool is_done() const noexcept {
+    const State s = state_.load(std::memory_order_acquire);
+    return s == State::ready || s == State::failed;
+  }
+
+  bool try_take(std::filesystem::path& out_path, std::string* out_error = nullptr) {
+    const State s = state_.load(std::memory_order_acquire);
+    if (s != State::ready && s != State::failed) return false;
+    if (worker_.joinable()) worker_.join();
+    out_path = (s == State::ready) ? std::move(result_) : std::filesystem::path{};
+    if (out_error) *out_error = (s == State::failed) ? std::move(error_) : std::string{};
+    result_.clear();
+    error_.clear();
+    state_.store(State::idle, std::memory_order_release);
+    return true;
+  }
+
+  void reset() noexcept {
+    stop_.store(true, std::memory_order_release);
+    try {
+      if (worker_.joinable()) worker_.join();
+    } catch (...) {}
+    result_.clear();
+    error_.clear();
+    state_.store(State::idle, std::memory_order_release);
+  }
+
+ private:
+  enum class State : std::uint8_t { idle, pending, ready, failed };
+  static_assert(std::atomic<State>::is_always_lock_free);
+  std::atomic<State> state_{State::idle};
+  std::atomic<bool> stop_{false};
+  std::filesystem::path result_;
+  std::string error_;
+  std::thread worker_;
+};
+
+std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots);
+inline std::filesystem::path find_default_preview_tae(const std::filesystem::path& models_dir) {
+  if (models_dir.empty()) return {};
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_preview_tae(std::span(&root, 1));
+}
+
 std::span<const engine::OptionDef> option_defs() noexcept;
+void check_spectral(const Options& options);
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value);
 Options parse(const engine::Options& common, bool dedupe_loras = true);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);
 std::string low_step_no_lora_warning(const Options& options, const StepHead& head);
+std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
+                                          bool allow_download, bool emit_log = true);
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae,
-                       bool emit_log = true);
+                       bool emit_log = true, bool allow_preview_download = false);
 engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);

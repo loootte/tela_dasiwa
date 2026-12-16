@@ -50,10 +50,21 @@ struct ImageArtifact {
 
 enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
-struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
+struct ArtifactLookup {
+  enum class Status : std::uint8_t { ok, not_found, not_ready, failed } status = Status::not_found;
+  std::shared_ptr<ArtifactFile> file;
+};
+struct RemixSource {
+  ArtifactLookup::Status status = ArtifactLookup::Status::not_found;
+  std::shared_ptr<ArtifactFile> file;
+  std::string model, size;
+  int width = 0, height = 0, frames = 0;
+  std::optional<double> seconds;
+};
 
 struct VideoRecord {
   std::string id, model, size_label;
+  double fps = double(k_default_video_fps);
   VideoJobStatus status = VideoJobStatus::queued;
   int progress = 0;
   std::uint64_t version = 0;
@@ -125,6 +136,7 @@ struct ServerCore {
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
   ArtifactLookup get_video_artifact(const std::string& id);
+  RemixSource get_video_remix_source(const std::string& id);
   DeleteResult delete_video(const std::string& id);
   void handle_video_events(httplib::Response& res, std::string_view id);
   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);

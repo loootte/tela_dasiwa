@@ -122,7 +122,8 @@ function(tela_apply_warnings target)
       list(APPEND _msvc_flags /WX)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_msvc_flags}>")
-    if(target STREQUAL "tela_kernels_120a")
+    if(target STREQUAL "tela_kernels" OR target STREQUAL "tela_kernels_120a")
+      # Both targets compile third-party CUTLASS 3.x / CuTe headers, which fail MSVC /permissive- on CUDA 13.4.
       target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/permissive>")
     else()
       target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj>")
@@ -275,6 +276,8 @@ add_library(tela_common STATIC
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/guidance.cu
+  src/models/common/spectral.cpp
+  src/models/common/spectral_kernels.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
   src/models/common/tokenizer.cpp
@@ -312,6 +315,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dit_quantize.cpp
   src/models/h3/dit_weights.cpp
   src/models/h3/dit_sampler.cpp
+  src/models/h3/dit_spectral.cpp
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
   src/models/h3/refmod.cpp
@@ -326,11 +330,13 @@ add_library(tela_h3_video_vae STATIC
   src/models/h3/video_vae.cpp
   src/models/h3/video_vae_encode.cpp
   src/models/h3/image_vae.cpp
+  src/models/h3/tae.cpp
   src/models/h3/kernels/video_vae_attn.cu
   src/models/h3/kernels/video_vae_patch.cu
   src/models/h3/kernels/video_vae_quant.cu
   src/models/h3/kernels/video_vae_w4a4.cu
   src/models/h3/kernels/image_vae_kernels.cu
+  src/models/h3/kernels/tae.cu
 )
 target_link_libraries(tela_h3_video_vae PUBLIC tela_common)
 tela_apply_warnings(tela_h3_video_vae)
@@ -693,6 +699,7 @@ if(TELA_TESTS)
   tela_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp tela_kernels)
   tela_add_test(cpu kernels_nvfp4_format tests/cpu/kernels_nvfp4_format.cpp tela_kernels tela_engine)
   tela_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp tela_kernels tela_w4a4)
+  tela_add_test(cpu spectral_trace tests/cpu/spectral_trace.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp tela_h3_dit)
   tela_add_test(cpu lora_universal tests/cpu/lora_universal.cpp tela_lora tela_h3_dit)
   tela_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp tela_h3_dit tela_engine)
@@ -717,6 +724,7 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu vae_image tests/cpu/vae_image.cpp tela_h3_video_vae tela_cli_support)
+  tela_add_test(cpu h3_preview_tae tests/cpu/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
   tela_add_test(cpu vram_pick tests/cpu/vram_pick.cpp tela_vram)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp tela_core)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/safetensors_prefix_filter.cpp tela_core)
@@ -797,6 +805,7 @@ if(TELA_TESTS)
     stack_headroom
     tokenizer_gemma
     upscaler_cli_and_policy
+    h3_preview_tae
     PROPERTIES LABELS "cpu;mt"
   )
 
@@ -826,6 +835,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp tela_kernels)
   tela_add_test(l0 kernels_fuzz tests/l0/kernels_fuzz.cpp tela_kernels)
   tela_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp tela_kernels tela_h3_dit)
+  tela_add_test(l0 kernels_spectral tests/l0/kernels_spectral.cpp tela_common)
   tela_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu tela_kernels)
   tela_add_test(l0 kernels_linear_calibrate_int4 tests/l0/kernels_linear_calibrate_int4.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_int4 tests/l0/kernels_linear_int4.cpp tela_kernels)
@@ -842,6 +852,7 @@ if(TELA_TESTS)
   tela_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp tela_h3_dit)
   tela_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp tela_h3_dit)
   tela_add_test(l0 model_sampler tests/l0/model_sampler.cpp tela_h3_dit)
+  tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae)
   tela_add_test(l0 preview_defer_sync tests/l0/preview_defer_sync.cpp tela_cli_support)
   tela_add_test(l0 plan_cache_war tests/l0/plan_cache_war.cu tela_plan)
   tela_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp tela_h3_dit)
@@ -899,6 +910,7 @@ if(TELA_TESTS)
     kernels_linear_norm
     kernels_linear_w4a8
     kernels_norm
+    kernels_spectral
     plan_cache_war
     seedvr2_vae
     vae_dec_attn

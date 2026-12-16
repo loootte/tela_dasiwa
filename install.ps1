@@ -34,7 +34,7 @@ param(
       try {
         $ErrorActionPreference = "Continue"
         $SmiOut = (& $SmiExe 2>$null | Out-String)
-        if ($SmiOut -match 'CUDA Version:\s*(\d+)\.(\d+)') {
+        if ($SmiOut -match 'CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)') {
           $DriverMajor = [int]$Matches[1]
           $DriverCuda = "$($Matches[1]).$($Matches[2])"
         }

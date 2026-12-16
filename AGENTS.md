@@ -39,6 +39,16 @@ C++/CUDA personas read `docs/CODING_STYLE.md` first (never external coding/style
   Cover 4 beats in order: (1) What works today, (2) The problem, (3) What this changes, (4) What it buys & tradeoffs.
 - **Technical reviews (`GENERAL_OF_PRS`, `BIG_CHIEF_UNSLOP`, PR proofs):** Keep exact `file:line`, CLI flags, and measured metrics.
 
+## User-Facing Documentation Writing Style
+
+Applies to every public README, HuggingFace model or dataset card, `docs/` page, changelog, and release note across `sfumato-ai/` repos:
+
+- **Zero parenthesis walls:** Never stack inline `(...)` asides inside prose, headings, or table cells. If a detail matters, give it its own short sentence or table column; otherwise cut it.
+- **Direct, concise human prose:** Lead with what the tool or model does, a copy-pasteable quickstart, and measured numbers. Skip throat-clearing, marketing hype, and repeating the same point twice.
+- **No AI clichés or filler:** Cut words like "seamlessly", "comprehensive", "robust", "cutting-edge", "leverages", "delves into", and "state-of-the-art" unless backed by a measured metric. Avoid nested em-dashes and stacked qualifiers.
+- **Show exact reproducible commands and clean tables:** Put real verbatim CLI commands and before/after metric tables front and center so a reader can verify results in one scan.
+- **Consistent visual presentation:** Match banner dimensions, badge style, and repo layout across `sfumato-ai/` repositories.
+
 ## Mandatory Visual Inspection Law (Zero-Lie Rule)
 
 Every agent touching a model, kernel, sampler, VAE, quantizer, or visual feature **MUST open and inspect the actual rendered frames itself** — never claim "clean", "works", or approve from metrics, subagent summaries, or zoomed-out contact sheets:

@@ -770,7 +770,7 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
   clean_out.active = false;
 }
 
-void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json) {
+void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json, int compression) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
   const std::string ext = parse::ascii_lower(image.extension().string());
@@ -784,9 +784,14 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
                "-s", std::to_string(out.width) + "x" + std::to_string(out.height),
                "-i", "-", "-frames:v", "1"};
   if (ext == ".jpg" || ext == ".jpeg") {
-    args.insert(args.end(), {"-q:v", "2"});
+    const int qv = compression >= 0
+                       ? std::clamp(2 + static_cast<int>(std::lround(double(100 - std::clamp(compression, 0, 100)) * 29.0 / 100.0)),
+                                    2, 31)
+                       : 2;
+    args.insert(args.end(), {"-q:v", std::to_string(qv)});
   } else {
-    args.insert(args.end(), {"-c:v", "libwebp", "-quality", "95"});
+    const int webp_q = compression >= 0 ? std::clamp(compression, 0, 100) : 95;
+    args.insert(args.end(), {"-c:v", "libwebp", "-quality", std::to_string(webp_q)});
   }
   if (!metadata_json.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_json)});
   args.push_back(image.string());

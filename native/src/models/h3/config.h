@@ -15,6 +15,7 @@ inline constexpr int ffn = 14336;
 inline constexpr int text_dim = 5120;
 inline constexpr int latent_channels = 24;
 inline constexpr int patch = 2;
+inline constexpr int latent_pixels = 16;
 inline constexpr int video_in = latent_channels * patch * patch;
 inline constexpr int audio_in = 32;
 inline constexpr int audio_streams = 2;

@@ -1,5 +1,6 @@
 #include "engine/options.h"
 
+#include "core/fetch.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -65,6 +66,34 @@ void apply_dial(Options& opts, std::string_view key, std::string_view value, boo
   has_dials = true;
   if (spec.clear) opts.dials.clear();
   else opts.dials.push_back(spec);
+}
+
+void apply_spectral(Options& opts, std::string_view key, std::string_view value) {
+  const std::string_view spec = trim(value);
+  const std::size_t colon = spec.find(':');
+  const std::string head = ascii_lower(spec.substr(0, colon));
+  const std::string_view rest = colon == std::string_view::npos ? std::string_view{} : spec.substr(colon + 1);
+  spectral::Config next;
+  if (head == "on") {
+    next.mode = spectral::Mode::online;
+    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    const std::vector<std::string_view> parts = colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
+    if (parts.size() > 2) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
+    if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
+    if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
+    if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
+      fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
+  } else if (head == "fixed") {
+    next.mode = spectral::Mode::fixed;
+    next.schedule_spec = std::string(trim(rest));
+    if (next.schedule_spec.empty())
+      fail(key, value, "wanted fixed:<schedule>, e.g. fixed:0.65@0,1.0@2 or fixed:30x52@0,46x80@2");
+    spectral::validate_schedule_syntax(next.schedule_spec);
+  } else if (head != "off" || colon != std::string_view::npos) {
+    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]], or fixed:<schedule>");
+  }
+  opts.spectral = std::move(next);
 }
 
 void apply_quant(Options& opts, std::string_view value) {
@@ -234,6 +263,7 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return true; }
   if (norm == "lora") { apply_lora(opts, norm, value, seen.has_loras); return true; }
   if (norm == "dial") { apply_dial(opts, norm, value, seen.has_dials); return true; }
+  if (norm == "spectral") { apply_spectral(opts, norm, value); return true; }
   if (norm == "format") {
     static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
         {"int4", linear::Format::int4}, {"int8", linear::Format::int8}, {"nvfp4", linear::Format::nvfp4},
@@ -289,11 +319,9 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "preview") {
-    static constexpr std::pair<std::string_view, PreviewMode> k_preview[] = {
-        {"auto", PreviewMode::auto_}, {"", PreviewMode::on}, {"on", PreviewMode::on}, {"1", PreviewMode::on},
-        {"true", PreviewMode::on}, {"off", PreviewMode::off}, {"0", PreviewMode::off}, {"false", PreviewMode::off},
-    };
-    opts.preview = named(norm, value, k_preview, ascii_lower(value));
+    const PreviewSpec spec = parse_preview_spec(norm, value);
+    opts.preview = spec.hud;
+    opts.preview_vae = spec.vae;
     return true;
   }
   if (norm == "residency") { opts.overrides.residency = named(norm, value, gpu::residency_names); return true; }
@@ -361,6 +389,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"capture-hessians", OptionKind::host_path, HttpPolicy::deny},
       {"lora", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "loras", true},
       {"dial", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "dials", true, false, true},
+      {"spectral", OptionKind::flag, HttpPolicy::allow},
       {"format", OptionKind::text, HttpPolicy::deny},
       {"hadamard", OptionKind::flag, HttpPolicy::deny},
       {"device", OptionKind::integer, HttpPolicy::deny},
@@ -580,6 +609,62 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
   return parsed;
 }
 
+PreviewSpec parse_preview_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) return {PreviewMode::on, {PreviewVaeMode::auto_, {}, 0.f}};
+
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+  if (tokens.empty() || tokens[0].empty() || tokens.size() > 2)
+    fail(key, value, "wanted <auto|on|off|linear|vae|path>[:fps=<N>]");
+
+  float parsed_fps = 0.f;
+  const bool has_fps = tokens.size() == 2;
+  if (has_fps) {
+    const std::string_view mod = tokens[1];
+    const std::string mod_low = ascii_lower(mod);
+    if (!mod_low.starts_with("fps="))
+      fail(key, value, "unknown modifier '" + std::string(mod) + "' (expected :fps=<N> or :fps=full)");
+    const std::string_view fps_sv = mod.substr(4);
+    const std::string fps_low = ascii_lower(fps_sv);
+    if (fps_low.empty()) fail(key, value, ":fps value is empty (expected (0, 24] or full)");
+    if (fps_low == "full" || fps_low == "auto") {
+      parsed_fps = 0.f;
+    } else {
+      const float fps = positive<float>(key, value, fps_sv);
+      if (fps > 24.f) fail(key, value, ":fps must be in (0, 24]");
+      parsed_fps = fps;
+    }
+  }
+
+  const std::string_view base = tokens[0];
+  const std::string low = ascii_lower(base);
+  if (low == "auto") return {PreviewMode::auto_, {PreviewVaeMode::auto_, {}, parsed_fps}};
+  if (low == "on" || low == "1" || low == "true") return {PreviewMode::on, {PreviewVaeMode::auto_, {}, parsed_fps}};
+  if (low == "off" || low == "0" || low == "false" || low == "none") {
+    if (has_fps) fail(key, value, ":fps is not valid with preview=" + low);
+    return {PreviewMode::off, {PreviewVaeMode::off, {}, 0.f}};
+  }
+  if (low == "linear") {
+    if (has_fps) fail(key, value, ":fps is not valid with preview=linear");
+    return {PreviewMode::on, {PreviewVaeMode::off, {}, 0.f}};
+  }
+  if (low == "vae") return {PreviewMode::on, {PreviewVaeMode::required, {}, parsed_fps}};
+
+  const bool is_url = fetch::is_url(base);
+  const bool looks_like_path = is_url || low.ends_with(".safetensors") ||
+                               base.find('/') != std::string_view::npos || base.find('\\') != std::string_view::npos ||
+                               parse::has_drive_prefix(base);
+  if (!looks_like_path)
+    fail(key, value, "must be auto, on, off, linear, vae, or a .safetensors path/URL (optional :fps=<N>)");
+  if (is_url) {
+    try {
+      (void)fetch::parse_url(base);
+    } catch (const std::exception& err) {
+      fail(key, value, err.what());
+    }
+  }
+  return {PreviewMode::on, {PreviewVaeMode::explicit_path, parse::path_from_utf8(base), parsed_fps}};
+}
+
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<scale>][:vae=<path>][:<k>=<v>...]");
 
@@ -655,6 +740,12 @@ void validate_prompt_refs(const Options& opts, const ModelSpec& spec) {
   if (opts.prompt_refs.empty() || spec.supports_prompt_refs) return;
   const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
   throw ValidationError("refs: " + family + " does not support :prompt references", "refs");
+}
+
+void validate_spectral_trace(const Options& opts, const ModelSpec& spec) {
+  if (!opts.spectral.active() || spec.supports_spectral_trace) return;
+  const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+  throw ValidationError("spectral: " + family + " does not support --spectral", "spectral");
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {

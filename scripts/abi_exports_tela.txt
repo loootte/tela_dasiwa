@@ -6,6 +6,7 @@ tela_error
 tela_free_vram
 tela_get_audio_latent
 tela_get_output_spec
+tela_get_preview_frames
 tela_inputs_bytes
 tela_open
 tela_open_ex

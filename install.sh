@@ -50,7 +50,7 @@ esac
 detect_driver_cuda() {
   command -v nvidia-smi >/dev/null 2>&1 || return 1
   smi_out="$(nvidia-smi 2>/dev/null || true)"
-  cuda_ver="$(printf '%s\n' "$smi_out" | sed -n 's/.*CUDA Version:[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
+  cuda_ver="$(printf '%s\n' "$smi_out" | sed -nE 's/.*CUDA (UMD )?Version:[[:space:]]*([0-9]+\.[0-9]+).*/\2/p' | head -n 1)"
   [ -n "$cuda_ver" ] || return 1
   printf '%s\n' "$cuda_ver"
 }

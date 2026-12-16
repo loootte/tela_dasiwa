@@ -23,9 +23,9 @@ using layout::Segment;
 using model::audio_in;
 using model::audio_streams;
 using model::latent_channels;
+using model::latent_pixels;
 using model::patch;
 
-constexpr int k_latent_pixels = 16;
 constexpr std::array<int, 5> k_frames_per_token = {1, 4, 4, 4, 4};
 constexpr double k_frame_rescale = 5.0 / 3.0;
 constexpr std::size_t k_row_floats = std::size_t(latent_channels) * patch * patch;
@@ -73,15 +73,7 @@ struct Frame {
 Frame frame_of(int h, int w) {
   if (h % patch || w % patch || std::min(h, w) <= 0)
     fail("pack: a latent of " + std::to_string(h) + "x" + std::to_string(w) + " does not split into 2x2 patches");
-  const double sqrt_area = std::sqrt(double(h) * w);
-  const auto axis = [&](int dim) {
-    const double ratio = dim / sqrt_area;
-    const int n = dim / patch;
-    std::vector<double> at(n);
-    for (int i = 0; i < n; ++i) at[i] = (double(i) * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0;
-    return at;
-  };
-  return {h / patch, w / patch, axis(h), axis(w)};
+  return {h / patch, w / patch, layout::spatial_axis(h, h, w), layout::spatial_axis(w, h, w)};
 }
 
 double frame_span(int k) { return k_frame_rescale * k_frames_per_token[k % 5]; }
@@ -268,7 +260,7 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
       if (!sheets[i].latent.empty()) refuse(label + " is :prompt but carries VAE latents");
       continue;
     }
-    grid(label, 1, sheets[i].h, sheets[i].w, sheets[i].latent.size(), 1, g.sheets[i].height / k_latent_pixels, g.sheets[i].width / k_latent_pixels);
+    grid(label, 1, sheets[i].h, sheets[i].w, sheets[i].latent.size(), 1, g.sheets[i].height / latent_pixels, g.sheets[i].width / latent_pixels);
   }
   if (e.guides.size() != g.guides.size())
     refuse("got " + std::to_string(e.guides.size()) + " encoded guides, the inputs need " + std::to_string(g.guides.size()));
@@ -279,11 +271,11 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
       continue;
     }
     grid(label, e.guides[i].t, e.guides[i].h, e.guides[i].w, e.guides[i].latent.size(),
-         latent_frames(g.guides[i].frames), g.guides[i].height / k_latent_pixels, g.guides[i].width / k_latent_pixels);
+         latent_frames(g.guides[i].frames), g.guides[i].height / latent_pixels, g.guides[i].width / latent_pixels);
   }
   if (!e.canvas.empty()) {
     grid("the canvas", e.canvas.t, e.canvas.h, e.canvas.w, e.canvas.latent.size(), g.video_t,
-         g.height / k_latent_pixels, g.width / k_latent_pixels);
+         g.height / latent_pixels, g.width / latent_pixels);
     if (!e.canvas.mask.empty() && e.canvas.mask.size() != e.canvas.latent.size())
       refuse("the canvas mask size does not match the canvas latent");
     if (!e.canvas.audio_latent.empty() &&
@@ -302,7 +294,7 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
       refuse("keyframe " + std::to_string(i + 1) + " frame_index " + std::to_string(kf.frame_index) +
              " is outside the video's " + std::to_string(g.frames) + " frames");
     grid("keyframe " + std::to_string(i + 1), kf.t, kf.h, kf.w, kf.latent.size(), kf.t,
-         g.height / k_latent_pixels, g.width / k_latent_pixels);
+         g.height / latent_pixels, g.width / latent_pixels);
     if (kf.audio_t < 0 || (kf.audio_t == 0 && !kf.audio_latent.empty()) ||
         (kf.audio_t > 0 && kf.audio_latent.size() != latent_size(kf.audio_t)))
       refuse("keyframe " + std::to_string(i + 1) + " audio latent shape does not match audio_t " +
@@ -590,8 +582,8 @@ PackSettings effective_pack_settings(const PackSettings& settings, std::span<con
 tela_inputs inputs_with_keyframe_canvas(const tela_inputs& inputs, const Encoded& e) {
   tela_inputs out = inputs;
   if (out.width == 0 && out.height == 0 && !e.keyframes.empty()) {
-    out.width = e.keyframes.front().w * k_latent_pixels;
-    out.height = e.keyframes.front().h * k_latent_pixels;
+    out.width = e.keyframes.front().w * latent_pixels;
+    out.height = e.keyframes.front().h * latent_pixels;
   }
   return out;
 }
@@ -650,7 +642,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   const std::uint64_t seed = inputs.seed;
   r.text = e.prompt.states;
   r.visual_aug = settings.visual_aug, r.audio_aug = settings.audio_aug;
-  r.video_t = g.video_t, r.video_h = g.height / k_latent_pixels, r.video_w = g.width / k_latent_pixels, r.audio_t = g.audio_t;
+  r.video_t = g.video_t, r.video_h = g.height / latent_pixels, r.video_w = g.width / latent_pixels, r.audio_t = g.audio_t;
   const std::size_t video_floats = std::size_t(latent_channels) * r.video_t * r.video_h * r.video_w;
   const std::size_t audio_floats = std::size_t(audio_in) * audio_streams * r.audio_t;
   r.shift_video = settings.shift_video, r.shift_audio = settings.shift_audio;
@@ -791,7 +783,7 @@ PreparedInputs prepare_inputs(const Encoded& e, const tela_inputs& inputs, const
   check_pieces(e, p.g, settings.audio_mode);
   check_knots(settings.knots, who);
   p.sheets = encoded_sheets(e);
-  p.target = frame_of(p.g.height / k_latent_pixels, p.g.width / k_latent_pixels);
+  p.target = frame_of(p.g.height / latent_pixels, p.g.width / latent_pixels);
   p.eff_audio = (p.g.audio_t <= 0) ? AudioMode::none : settings.audio_mode;
   const std::uint64_t seed = inputs.seed;
   std::vector<std::uint8_t> sheet_prompt_only;
@@ -1111,7 +1103,7 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
 
 WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t,
                                             std::span<const engine::GuideClipSpec> guide_clips) {
-  const int vh = g.height / k_latent_pixels, vw = g.width / k_latent_pixels;
+  const int vh = g.height / latent_pixels, vw = g.width / latent_pixels;
   const std::size_t frame_tokens = std::size_t(vh / patch) * std::size_t(vw / patch);
   int audio_t = g.audio_t;
   if (g.video_t > 0 && g.audio_t > 0) {
@@ -1123,8 +1115,8 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
   for (const GuideGeometry& gg : g.guides) {
     if (gg.is_prompt_only) continue;
     const int guide_t = std::min(win_t, latent_frames(gg.frames));
-    ref_video_tokens += std::size_t(guide_t) * std::size_t(gg.height / (k_latent_pixels * patch)) *
-                        std::size_t(gg.width / (k_latent_pixels * patch));
+    ref_video_tokens += std::size_t(guide_t) * std::size_t(gg.height / (latent_pixels * patch)) *
+                        std::size_t(gg.width / (latent_pixels * patch));
   }
   std::size_t guide_clip_audio_tokens = 0;
   for (const engine::GuideClipSpec& gc : guide_clips) {
@@ -1139,8 +1131,8 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
   std::size_t ref_img_tokens = 0;
   for (const SheetGeometry& sh : g.sheets) {
     if (sh.is_prompt_only) continue;
-    ref_img_tokens += std::size_t(sh.height / (k_latent_pixels * patch)) *
-                      std::size_t(sh.width / (k_latent_pixels * patch));
+    ref_img_tokens += std::size_t(sh.height / (latent_pixels * patch)) *
+                      std::size_t(sh.width / (latent_pixels * patch));
   }
   std::size_t refmod_tokens = 0;
   for (const RefModBlock& rm : refmods) {

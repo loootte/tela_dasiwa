@@ -1,6 +1,7 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -338,14 +339,41 @@ std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
   return out;
 }
 
-int Process::finish(int timeout_ms) {
+int Process::finish(int timeout_ms, const std::atomic<bool>* cancel) {
   if (timeout_ms < 0) throw std::invalid_argument(name_ + ": negative finish timeout");
   close_stdin();
 #ifdef _WIN32
   if (!process_) return -1;
-  const DWORD wait = WaitForSingleObject(static_cast<HANDLE>(process_),
-                                         timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : INFINITE);
-  const bool timed_out = wait == WAIT_TIMEOUT;
+  const auto deadline = timeout_ms > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                                       : std::chrono::steady_clock::time_point{};
+  DWORD wait = WAIT_OBJECT_0;
+  bool cancelled = false;
+  if (!cancel) {
+    wait = WaitForSingleObject(static_cast<HANDLE>(process_),
+                               timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : INFINITE);
+  } else {
+    for (;;) {
+      if (cancel->load(std::memory_order_acquire)) {
+        cancelled = true;
+        wait = WAIT_TIMEOUT;
+        break;
+      }
+      DWORD slice_ms = 20;
+      if (timeout_ms > 0) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        if (left <= 0) {
+          wait = WAIT_TIMEOUT;
+          break;
+        }
+        slice_ms = static_cast<DWORD>(std::min<long long>(left, 20));
+      }
+      wait = WaitForSingleObject(static_cast<HANDLE>(process_), slice_ms);
+      if (wait != WAIT_TIMEOUT) break;
+    }
+  }
+  const bool timed_out = !cancelled && wait == WAIT_TIMEOUT;
   bool term_failed = false;
   if (wait != WAIT_OBJECT_0) {
     if (!TerminateProcess(static_cast<HANDLE>(process_), 1) &&
@@ -361,6 +389,7 @@ int Process::finish(int timeout_ms) {
   process_ = nullptr;
   if (out_) CloseHandle(static_cast<HANDLE>(out_)), out_ = nullptr;
   if (term_failed) throw std::runtime_error(name_ + ": TerminateProcess failed while waiting for exit");
+  if (cancelled) return -1;
   if (wait == WAIT_FAILED) throw std::runtime_error(name_ + ": waiting for exit failed");
   if (timed_out) throw std::runtime_error(name_ + ": exit timed out after " + std::to_string(timeout_ms) + " ms");
   return static_cast<int>(code);
@@ -369,27 +398,39 @@ int Process::finish(int timeout_ms) {
   int status = 0;
   pid_t rc = -1;
   bool timed_out = false;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  bool cancelled = false;
+  const bool poll = timeout_ms > 0 || cancel != nullptr;
+  const auto deadline = timeout_ms > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                                       : std::chrono::steady_clock::time_point{};
+  auto kill_and_reap = [&] {
+    if (::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH) {
+      pid_ = 0;
+      if (out_ >= 0) ::close(out_), out_ = -1;
+      throw std::runtime_error(name_ + ": kill failed while waiting for exit");
+    }
+    do {
+      rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+    } while (rc < 0 && errno == EINTR);
+  };
   for (;;) {
-    rc = ::waitpid(static_cast<pid_t>(pid_), &status, timeout_ms > 0 ? WNOHANG : 0);
+    if (cancel && cancel->load(std::memory_order_acquire)) {
+      cancelled = true;
+      kill_and_reap();
+      break;
+    }
+    rc = ::waitpid(static_cast<pid_t>(pid_), &status, poll ? WNOHANG : 0);
     if (rc < 0 && errno == EINTR) continue;
     if (rc != 0) break;
-    if (std::chrono::steady_clock::now() >= deadline) {
+    if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
       timed_out = true;
-      if (::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH) {
-        pid_ = 0;
-        if (out_ >= 0) ::close(out_), out_ = -1;
-        throw std::runtime_error(name_ + ": kill failed while waiting for exit");
-      }
-      do {
-        rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
-      } while (rc < 0 && errno == EINTR);
+      kill_and_reap();
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   pid_ = 0;
   if (out_ >= 0) ::close(out_), out_ = -1;
+  if (cancelled) return -1;
   if (timed_out) throw std::runtime_error(name_ + ": exit timed out after " + std::to_string(timeout_ms) + " ms");
   if (rc < 0) return -1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -600,11 +641,13 @@ bool is_process_alive(std::uint64_t pid) noexcept {
 #endif
 }
 
-int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes) {
+int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes,
+                         const std::atomic<bool>* cancel) {
   if (stdin_bytes > 0 && !stdin_data) throw std::invalid_argument("run_subprocess_stdin: null stdin_data");
+  if (cancel && cancel->load(std::memory_order_acquire)) return -1;
   Process proc(args, true, false);
   if (stdin_bytes > 0) proc.write_all(stdin_data, stdin_bytes);
-  return proc.finish();
+  return proc.finish(0, cancel);
 }
 
 }

@@ -22,6 +22,8 @@ namespace tela::cli {
 inline constexpr std::size_t k_max_video_jobs = 64;
 inline constexpr std::size_t k_max_image_artifacts = 32;
 inline constexpr int k_default_video_fps = 24;
+inline constexpr int k_default_video_seconds = 4;
+inline constexpr std::string_view k_default_video_size = "720x1280";
 
 struct ServeConfig {
   std::string host = "127.0.0.1";

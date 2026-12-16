@@ -112,7 +112,7 @@ class Process {
   void write_all(const void* data, std::size_t bytes) const;
   void close_stdin() noexcept;
   std::vector<std::uint8_t> read_all(int timeout_ms = 0) const;
-  int finish(int timeout_ms = 0);
+  int finish(int timeout_ms = 0, const std::atomic<bool>* cancel = nullptr);
 
  private:
   std::string name_;
@@ -151,9 +151,54 @@ struct HostBudget {
   bool allow_pin = true;
 };
 
-inline std::size_t host_reserve_bytes(std::size_t total_bytes) noexcept {
+constexpr std::size_t k_win_pin_ratio_threshold_bytes = std::size_t(48) << 30;
+constexpr std::size_t k_win_pin_ratio_cap_bytes = std::size_t(16) << 30;
+constexpr std::size_t k_win_commit_guard_bytes = std::size_t(4352) << 20;
+constexpr std::size_t k_win_commit_guard_min_total_bytes = std::size_t(8) << 30;
+
+constexpr std::size_t mul_div_floor(std::size_t val, std::size_t num, std::size_t den) noexcept {
+  if (den == 0 || num == 0 || val == 0) return 0;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  if (val <= k_max / num) return (val * num) / den;
+  const std::size_t q = val / den;
+  const std::size_t r = val % den;
+  if (q > k_max / num) return k_max;
+  const std::size_t hi = q * num;
+  const std::size_t lo = r <= k_max / num ? (r * num) / den : (r / den) * num;
+  return hi > k_max - lo ? k_max : hi + lo;
+}
+
+constexpr std::size_t host_reserve_bytes(std::size_t total_bytes) noexcept {
   if (total_bytes == 0) return 0;
   return std::min(total_bytes / 4, std::clamp(total_bytes / 8, std::size_t(512) << 20, std::size_t(4) << 30));
+}
+
+constexpr std::size_t host_pin_limit_for_total(std::size_t total_bytes, bool is_windows = k_is_windows) noexcept {
+  if (total_bytes == 0) return std::numeric_limits<std::size_t>::max();
+  const std::size_t reserve = host_reserve_bytes(total_bytes);
+  if (is_windows) return std::min(total_bytes / 2, total_bytes - reserve);
+  return std::min((total_bytes / 4) * 3, total_bytes - reserve);
+}
+
+constexpr std::size_t host_pin_free_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes,
+                                          std::optional<std::size_t> explicit_pin_limit = std::nullopt,
+                                          bool is_windows = k_is_windows) noexcept {
+  const auto sat_sub = [](std::size_t a, std::size_t b) noexcept { return a > b ? a - b : 0; };
+  if (explicit_pin_limit.has_value()) return sat_sub(*explicit_pin_limit, already_pinned_bytes);
+  const std::size_t static_limit = host_pin_limit_for_total(mem.total_bytes, is_windows);
+  std::size_t free_pin = sat_sub(static_limit, already_pinned_bytes);
+  if (!is_windows || mem.total_bytes == 0) return free_pin;
+  if (mem.commit_available_bytes > 0) {
+    const std::size_t commit_guard =
+        mem.total_bytes >= k_win_commit_guard_min_total_bytes ? k_win_commit_guard_bytes
+                                                              : host_reserve_bytes(mem.total_bytes);
+    free_pin = std::min(free_pin, sat_sub(mem.commit_available_bytes, commit_guard));
+  }
+  if (mem.total_bytes <= k_win_pin_ratio_threshold_bytes) {
+    const std::size_t ratio_cap = std::min(k_win_pin_ratio_cap_bytes, mul_div_floor(mem.available_bytes, 35, 100));
+    free_pin = std::min(free_pin, ratio_cap);
+  }
+  return free_pin;
 }
 
 inline HostTier plan_host_tier(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes,
@@ -202,6 +247,7 @@ CgroupMemCap read_cgroup_v1_mem_at(const std::filesystem::path& proc_cgroup_path
                                    std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 }
 std::size_t host_pin_limit_bytes() noexcept;
+std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes) noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 
@@ -255,7 +301,8 @@ std::uint64_t process_id() noexcept;
 bool is_process_alive(std::uint64_t pid) noexcept;
 bool is_executable(const std::filesystem::path& path) noexcept;
 
-int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
+int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes,
+                         const std::atomic<bool>* cancel = nullptr);
 
 }
 

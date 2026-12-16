@@ -24,7 +24,7 @@ extern "C" {
 #  endif
 #endif
 
-#define TELA_VERSION "0.5.21"
+#define TELA_VERSION "0.5.22"
 #define TELA_ABI_VERSION 5u
 
 typedef struct tela_engine tela_engine;
@@ -183,6 +183,12 @@ TELA_API void tela_cancel(tela_engine* engine);
 // Optional floats/shape/ndim pointers may be NULL. Audio latent is in canonical VAE-normalized
 // space (F32, engine-owned until next tela_render / tela_free_vram / tela_close).
 TELA_API int tela_get_audio_latent(const tela_engine* engine, const float** data, size_t* floats, int shape[4], int* ndim);
+// Returns 0 on success (1 if engine or rgb is NULL, populating tela_error(NULL)).
+// Sets *rgb = NULL, *frame_count = 0 when no multi-frame neural preview is available for the current step.
+// Buffer is engine-owned RGB24 [frame_count, height, width, 3], valid during TELA_STAGE_STEP_X0 and until
+// the next step or end of sampling.
+TELA_API int tela_get_preview_frames(const tela_engine* engine, const uint8_t** rgb, int* frame_count,
+                                     int* width, int* height, float* fps);
 
 #ifdef __cplusplus
 }

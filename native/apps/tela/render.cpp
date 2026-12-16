@@ -585,6 +585,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
                            const output_name::Fields* preview_fields = nullptr) {
   if (open_guard.hud) {
     had_preview = true;
+    open_guard.hud->set_engine(engine.handle);
     open_guard.hud->set_output_name(name);
     HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
     if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
@@ -597,6 +598,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   HudRelay relay{nullptr, out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
   if (is_preview_enabled(tela_preview_mode(engine.handle), 2)) {
     clip_hud = std::make_unique<PreviewHud>(name, preview_scale);
+    clip_hud->set_engine(engine.handle);
     relay.hud = clip_hud.get();
     if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
     else tela_set_progress(engine.handle, PreviewHud::callback, clip_hud.get());

@@ -1,5 +1,7 @@
 #include "models/h3/options.h"
 
+#include "core/fetch.h"
+#include "core/log.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/inpaint.h"
@@ -876,7 +878,54 @@ std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> r
   return parse::find_first_file(roots, "vae", k_order);
 }
 
-void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log) {
+std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots) {
+  static constexpr std::string_view k_order[2] = {k_taeh3_int8_file, k_taeh3_file};
+  if (const auto hit = parse::find_first_file(roots, "vae_approx", k_order); !hit.empty()) return hit;
+  return parse::find_first_file(roots, "vae", k_order);
+}
+
+std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
+                                          bool allow_download, bool emit_log) {
+  namespace fs = std::filesystem;
+  switch (spec.mode) {
+    case engine::PreviewVaeMode::off: return {};
+    case engine::PreviewVaeMode::auto_: return find_default_preview_tae(roots);
+    case engine::PreviewVaeMode::required: {
+      if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
+      if (!allow_download) return {};
+      if (fetch::is_offline())
+        throw engine::ValidationError(
+            "preview=vae: TAEH3 not found in vae_approx/ or vae/ and remote downloads are disabled (--offline / "
+            "TELA_OFFLINE=1); download taeh3_decoder_int8.safetensors to $TELA_MODELS/vae_approx/ or use --preview linear",
+            "preview");
+      try {
+        return fetch::resolve_url(k_taeh3_url, "vae_approx", roots, "preview_vae", emit_log);
+      } catch (const std::exception& err) {
+        throw std::runtime_error(std::format(
+            "preview=vae: failed to download taeh3_decoder_int8.safetensors ({}); place it in "
+            "$TELA_MODELS/vae_approx/ or use --preview linear",
+            err.what()));
+      }
+    }
+    case engine::PreviewVaeMode::explicit_path: {
+      const std::string raw = parse::utf8_from_path(spec.path);
+      if (fetch::is_url(raw)) {
+        if (!allow_download) return {};
+        return fetch::resolve_url(raw, "vae_approx", roots, "preview_vae", emit_log);
+      }
+      if (!parse::is_bare_filename(spec.path))
+        return parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", true, emit_log);
+      const fs::path approx = parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", false, emit_log);
+      std::error_code ec;
+      if (fs::exists(approx, ec) && !ec) return approx;
+      return parse::resolve_model(spec.path, "vae", roots, "preview_vae", true, emit_log);
+    }
+  }
+  return {};
+}
+
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log,
+                       bool allow_preview_download) {
   namespace fs = std::filesystem;
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
@@ -896,6 +945,9 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
       opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
   }
   opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
+  const bool can_dl_preview = allow_preview_download && opts.dub.empty() &&
+                              opts.preview_vae.mode != engine::PreviewVaeMode::auto_;
+  opts.preview_vae.path = resolve_preview_vae(opts.preview_vae, roots, can_dl_preview, emit_log);
 }
 
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
@@ -919,6 +971,35 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
       .is_oneshot = o.is_oneshot,
   };
+}
+
+void check_spectral(const Options& options) {
+  const spectral::Config& cfg = options.spectral;
+  if (!cfg.active()) return;
+  const auto conflict = [](const char* flag) {
+    throw engine::ValidationError(std::string("spectral: cannot be combined with --") + flag, flag);
+  };
+  if (options.window_frames > 0) conflict("window-frames");
+  if (options.pack.is_lock_video) conflict("dub");
+  if (!options.guide_clips.empty()) conflict("extend");
+  if (options.pack.guidance.needs_cfg()) conflict("guidance");
+  if (options.pack.guidance.has_slg()) conflict("slg");
+  if (options.pack.is_remake) conflict("remake");
+  if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
+  if (!options.canvas.empty()) conflict("canvas");
+  if (!options.mask.empty()) conflict("mask");
+  if (options.pack.is_facefix) conflict("facefix");
+  if (options.stop_after_step > 0) conflict("stop-after-step");
+  if (options.pack.resume_step > 0) conflict("resume-step");
+  if (!options.controlnet.empty()) conflict("controlnet");
+  if (options.latent_upscaler.active()) conflict("latent-upscaler");
+  if (options.pack.keyframe_until > 0.f) conflict("keyframe-until");
+  if (options.pack.denoise < 1.f) conflict("denoise");
+  if (!supports_spectral_trace(options.pack.sampler))
+    throw engine::ValidationError(
+        "spectral: needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m), got --sampler " +
+            options.sampler_name,
+        "sampler");
 }
 
 Options parse(const engine::Options& common, bool dedupe_loras) {
@@ -961,6 +1042,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   opts.is_oneshot = common.is_oneshot;
   if (!opts.has_explicit_asym) opts.overrides.asym = common.overrides.asym;
+  check_spectral(opts);
   return opts;
 }
 

@@ -214,6 +214,30 @@ void record_skip(FileStats& st, const std::string& name, const TensorView& v) {
   if (st.skipped_samples.size() < 3) st.skipped_samples.push_back(name);
 }
 
+bool matches_skip_in_cols(const Safetensors& map, const StemGroup& g, int skip_in_cols) {
+  if (skip_in_cols <= 0) return false;
+  auto dim1 = [&](KeyRole r) -> std::int64_t {
+    if (!g.has(r)) return 0;
+    const TensorView& v = map.at(g.at(r));
+    return (v.shape.size() == 2 && v.shape[0] >= 1 && v.shape[1] >= 1) ? v.shape[1] : 0;
+  };
+  if (g.has(KeyRole::lora_down) && g.has(KeyRole::lora_up)) return dim1(KeyRole::lora_down) == skip_in_cols;
+  if (g.has(KeyRole::diff)) return dim1(KeyRole::diff) == skip_in_cols;
+  if (g.has(KeyRole::hada_w1_a) && g.has(KeyRole::hada_w1_b) && g.has(KeyRole::hada_w2_a) &&
+      g.has(KeyRole::hada_w2_b) && g.has(KeyRole::hada_t1) == g.has(KeyRole::hada_t2))
+    return dim1(KeyRole::hada_w1_b) == skip_in_cols && dim1(KeyRole::hada_w2_b) == skip_in_cols;
+  auto kron_cols = [&](KeyRole dir, KeyRole dec_a, KeyRole dec_b, bool extra_dec = false) -> std::int64_t {
+    const bool has_dir = g.has(dir);
+    const bool has_dec = g.has(dec_a) || g.has(dec_b) || extra_dec;
+    if (has_dir == has_dec) return 0;
+    if (has_dir) return dim1(dir);
+    return (g.has(dec_a) && g.has(dec_b)) ? dim1(dec_b) : 0;
+  };
+  const std::int64_t c1 = kron_cols(KeyRole::lokr_w1, KeyRole::lokr_w1_a, KeyRole::lokr_w1_b);
+  const std::int64_t c2 = kron_cols(KeyRole::lokr_w2, KeyRole::lokr_w2_a, KeyRole::lokr_w2_b, g.has(KeyRole::lokr_t2));
+  return c1 > 0 && c2 > 0 && c1 <= skip_in_cols && c2 <= skip_in_cols && c1 * c2 == skip_in_cols;
+}
+
 std::string join_samples(const std::vector<std::string>& samples) {
   std::string out;
   for (std::size_t i = 0; i < samples.size(); ++i) {
@@ -670,6 +694,13 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
       if ((!g.peft_alpha.empty() || g.has(KeyRole::alpha)) && family_count == 0)
         throw std::runtime_error(where + "orphaned .alpha without adapter weights");
 
+      if (lin.skip_in_cols > 0 && lin.skip_in_cols != lin.cols && matches_skip_in_cols(map, g, lin.skip_in_cols)) {
+        for (const std::string& tn : g.tensors)
+          if (!tn.empty()) record_skip(st, tn, map.at(tn));
+        if (!g.peft_alpha.empty()) record_skip(st, g.peft_alpha, map.at(g.peft_alpha));
+        continue;
+      }
+
       std::optional<double> tensor_alpha;
       if (!g.peft_alpha.empty()) tensor_alpha = detail::read_alpha_checked(map, file.path, g.peft_alpha);
       else if (g.has(KeyRole::alpha)) tensor_alpha = detail::read_alpha_checked(map, file.path, g.at(KeyRole::alpha));
@@ -752,9 +783,10 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     if (st.matched_adapters > 0 && st.skipped_tensors > 0) {
       const std::uint64_t total_p = st.matched_params + st.skipped_params;
       const double pct = total_p > 0 ? (100.0 * double(st.skipped_params) / double(total_p)) : 0.0;
-      log("lora", std::format("{}: loaded {} adapter(s); skipped {} unmatched tensor(s) ({:.1f}% of params, e.g. {})",
-                              file.path.filename().string(), st.matched_adapters, st.skipped_tensors, pct,
-                              join_samples(st.skipped_samples)));
+      log("lora",
+          std::format("{}: loaded {} adapter(s); skipped {} unmatched/incompatible tensor(s) ({:.1f}% of params, e.g. {})",
+                      file.path.filename().string(), st.matched_adapters, st.skipped_tensors, pct,
+                      join_samples(st.skipped_samples)));
     }
   }
   return stack;

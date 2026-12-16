@@ -234,6 +234,11 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --size 1280x704 --frames 73 --audio generate --seed 42 \
     --prompt @/abs/t2v_prompt.txt -o /abs/t2v_guided.mp4
   ```
+- **Spectral Tracing with `--spectral`:** Coarse-to-fine latent resolution for single-stage samplers `lcm`, `euler`, `piflow`, `res_multistep`, and `dpmpp_2m`. `--spectral on[:<delta>[:<min_scale>]]` starts at `0.65` latent scale by default and grows to full size online. `--spectral fixed:<schedule>` follows explicit `HxW@step` or `scale@step` stages such as `fixed:0.65@0,1.0@2`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step`, `--guidance` stages, and `--slg`:
+  ```bash
+  tela render --sampler euler --steps 28 --size 1536x2048 --frames 1 --spectral on \
+    --prompt @/abs/still_prompt.txt -o /abs/still_spectral.png
+  ```
 
 ### Hardware precision matrix
 

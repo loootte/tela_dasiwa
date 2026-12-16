@@ -174,6 +174,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.resident_blocks < block_count) return {false, perf::k_off_streamed_blocks};
   if (model.buffers.branch_streamed) return {false, k_off_streamed_branch};
   if (request.layout_no_kf.rows > 0) return {false, perf::k_off_dynamic_layout};
+  if (request.spectral.active()) return {false, k_off_spectral_trace};
   if (controlnet::is_on(request, sigma)) return {false, k_off_controlnet};
 
   const layout::Layout& layout = request.layout;

@@ -373,8 +373,16 @@ jobs:
         with:
           arch: x64
 
+      - name: Restore ccache (Windows)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-release-sm86-120
+          max-size: 4G
+
       - name: Configure CMake (MSVC + sm_86/sm_120 Release + Werror)
         shell: bash
+        env:
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
         run: |
           set -euo pipefail
           cmake -S native -B build -G Ninja \
@@ -382,11 +390,17 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES="86;120" \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
 
       - name: Build DLLs, CLI apps, and CPU test targets
         shell: bash
+        env:
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
         run: |
           set -euo pipefail
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')

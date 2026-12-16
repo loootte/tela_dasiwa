@@ -570,13 +570,14 @@ std::size_t currently_pinned_bytes() noexcept {
 
 HostBudget probe_host_budget(bool allow_pin) noexcept {
   const HostMemInfo mem = host_mem_info();
-  const std::size_t pin_limit = host_pin_limit_bytes();
+  const auto explicit_limit = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB");
   const std::size_t pinned = currently_pinned_bytes();
+  const std::size_t static_limit = explicit_limit.value_or(host_pin_limit_for_total(mem.total_bytes, k_is_windows));
   return {
       .total_bytes = mem.total_bytes,
       .avail_bytes = mem.effective_available_bytes(),
-      .pin_free_bytes = pin_limit > pinned ? (pin_limit - pinned) : 0,
-      .allow_pin = allow_pin && (pin_limit > 0),
+      .pin_free_bytes = host_pin_free_bytes(mem, pinned, explicit_limit, k_is_windows),
+      .allow_pin = allow_pin && (static_limit > 0),
   };
 }
 
@@ -819,15 +820,14 @@ CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::p
 
 std::size_t host_pin_limit_bytes() noexcept {
   if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
-  const std::size_t total = host_mem_total_bytes();
-  if (total == 0) return std::numeric_limits<std::size_t>::max();
-  const std::size_t reserve = host_reserve_bytes(total);
-#ifdef _WIN32
-  // WDDM pins share the 50% physical RAM non-paged / GPU lock ceiling.
-  return std::min(total / 2, total - reserve);
-#else
-  return std::min((total / 4) * 3, total - reserve);
-#endif
+  return host_pin_limit_for_total(host_mem_total_bytes(), k_is_windows);
+}
+
+std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes) noexcept {
+  const std::size_t pin_free =
+      host_pin_free_bytes(mem, already_pinned_bytes, parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB"), k_is_windows);
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  return already_pinned_bytes > k_max - pin_free ? k_max : (already_pinned_bytes + pin_free);
 }
 
 std::size_t host_pin_headroom_bytes() noexcept {

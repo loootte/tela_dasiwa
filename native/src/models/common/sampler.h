@@ -75,6 +75,14 @@ constexpr bool needs_step_noise(Sampler sampler) noexcept {
   return false;
 }
 
+constexpr bool supports_spectral_trace(Sampler sampler) noexcept {
+  return stage_count(sampler) == 1 && (!needs_step_noise(sampler) || sampler == Sampler::lcm);
+}
+
+constexpr bool is_posterior_mean_sampler(Sampler sampler) noexcept {
+  return sampler == Sampler::euler || sampler == Sampler::res_multistep || sampler == Sampler::dpmpp_2m;
+}
+
 struct EvalPoint {
   int step = 0;
   int stage = 0;

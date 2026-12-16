@@ -189,7 +189,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     owned = copy_output(out);
   }
   const auto io0 = Clock::now();
-  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff));
+  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
   const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
@@ -324,6 +324,7 @@ int serve(const ServeConfig& cfg) {
   const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
+  st.policy.global_options.emplace_back("preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
@@ -381,6 +382,7 @@ int serve(const ServeConfig& cfg) {
     try {
       std::vector<std::string> open_options{"preload-codecs=on"};
       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+      open_options.emplace_back("preview=off");
       std::vector<const char*> ptrs;
       for (const std::string& o : open_options) ptrs.push_back(o.c_str());
       tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));

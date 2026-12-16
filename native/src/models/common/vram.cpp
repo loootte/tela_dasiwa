@@ -155,6 +155,32 @@ std::pair<int, std::size_t> fit_prefix(std::size_t avail, std::span<const std::s
   return {r, acc};
 }
 
+bool cached_device_flag(int device, cudaDeviceAttr attr, bool match_nonzero,
+                        std::array<std::atomic<std::int8_t>, 64>& cache) noexcept {
+  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
+  if (!has_driver) return false;
+  int dev = device;
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    dev = 0;
+  }
+  if (dev < 0) return false;
+  if (dev < static_cast<int>(cache.size())) {
+    const std::int8_t cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+  }
+  int val = 0;
+  if (cudaDeviceGetAttribute(&val, attr, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const bool result = match_nonzero ? (val != 0) : (val == 0);
+  if (dev < static_cast<int>(cache.size())) {
+    cache[static_cast<std::size_t>(dev)].store(result ? 2 : 1, std::memory_order_release);
+  }
+  return result;
+}
+
 }
 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes) {
@@ -165,7 +191,8 @@ std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_by
   CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
   std::size_t nvml_free_bytes = 0;
   const bool has_nvml_free = query_nvml_free_bytes(device, nvml_free_bytes);
-  return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);
+  return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes,
+                          is_wddm_device(device), total_bytes);
 }
 
 std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
@@ -176,7 +203,9 @@ std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::s
     const std::size_t raw = cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : (std::size_t(24) << 30);
     perf::state().note("vram_estimate_fallback",
                        cap_bytes > 0 ? "cudaMemGetInfo_failed; using vram_budget" : "cudaMemGetInfo_failed; assuming 24 GiB");
-    return sat_sub(budget_from_raw(raw), fixed_bytes);
+    const bool wddm = is_wddm_device(device);
+    const std::size_t floor_ref = (wddm && cap_bytes > 0) ? cap_bytes : raw;
+    return sat_sub(sat_sub(raw, safety_bytes(floor_ref, wddm)), fixed_bytes);
   }
 }
 
@@ -199,29 +228,19 @@ std::size_t self_used_bytes(int device) noexcept {
 }
 
 bool is_unified_memory(int device) noexcept {
-  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
-  if (!has_driver) return false;
-  int dev = device;
-  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    dev = 0;
-  }
-  if (dev < 0) return false;
   static std::array<std::atomic<std::int8_t>, 64> cache{};
-  if (dev < static_cast<int>(cache.size())) {
-    const std::int8_t cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
-    if (cached != 0) return cached == 2;
-  }
-  int integrated = 0;
-  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
-    (void)cudaGetLastError();
+  return cached_device_flag(device, cudaDevAttrIntegrated, true, cache);
+}
+
+bool is_wddm_device(int device) noexcept {
+  if constexpr (!os::k_is_windows) {
+    (void)device;
     return false;
+  } else {
+    if (is_unified_memory(device)) return false;
+    static std::array<std::atomic<std::int8_t>, 64> cache{};
+    return cached_device_flag(device, cudaDevAttrTccDriver, false, cache);
   }
-  const bool result = (integrated != 0);
-  if (dev < static_cast<int>(cache.size())) {
-    cache[static_cast<std::size_t>(dev)].store(result ? 2 : 1, std::memory_order_release);
-  }
-  return result;
 }
 
 os::HostBudget probe_host_budget(int device) noexcept {

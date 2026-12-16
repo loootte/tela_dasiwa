@@ -9,6 +9,7 @@
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
+#include "models/h3/tae.h"
 #include "plan/plan.h"
 
 #include <cuda_runtime.h>
@@ -30,6 +31,13 @@ struct ProgressRelay {
   tela_progress_fn fn = nullptr;
   void* ctx = nullptr;
   const std::atomic<bool>* cancel = nullptr;
+  tae::Decoder* tae = nullptr;
+  tae::Decoder* (*try_upgrade_tae)(void*) = nullptr;
+  void* upgrade_ctx = nullptr;
+  engine::PreviewFramesView* tae_view = nullptr;
+  float tae_fps = 0.f;
+  bool tae_allow_graph = true;
+  std::size_t tae_vram_budget = 0;
   tela_progress_event base{};
   void emit(tela_stage stage, double stage_ms = 0.0) {
     if (!fn) return;

@@ -11,7 +11,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
+| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#spectral-tracing---spectral"><b>Spectral Tracing</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
 > **Supported GPUs:** **NVIDIA RTX 20 / 30 / 40 / 50 series** (`sm_75` Turing / Tesla T4, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Release installers ship `sm_86`/`sm_89`/`sm_120` fatbins — build from source with `-DCMAKE_CUDA_ARCHITECTURES=75` (or `native`) for Turing / T4. `sm_80` (A100) is not supported.
@@ -55,7 +55,7 @@ Most open-source video and image generation still lives inside Python node graph
 
 What ships in the binary:
 
-- **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 (full-fidelity default: `--quant dit=int8 --quant text=int8`), with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
+- **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on`.
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
 - **Native Ideogram 4.6 dev (T2I & multi-ref image editing):** Text-to-image, crisp typography, and zero-mask photo editing with `--snapback` (locks untouched background pixels exact to your input photo). Runs on RTX 4090 in **`2.20 s`** DiT (`2.33 s` warm `tela serve`, `3.84 s` CLI) at 1K, **`4.05 s`** per edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
 - **Native 2D/3D upscaling (`--upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D) and **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**). Defaults to **`×2` and `INT8-ConvRot`**; run standalone (`-i clip.mp4`, preserving audio & FPS) or chained down to `3 GB` VRAM.
@@ -332,6 +332,24 @@ Turning on built-in Spark sparse attention adds a large speedup over dense atten
 | **ComfyUI 0.45 INT8 Dense** | `21.0 GB` | `34.6 s` | — | — | `4.41 s` |
 | **`tela` `dit=int8` + Spark** | `21.0 GB` | **`25.4 s`** | **`116.6 s`** | `0.599` | **`1.66 s`** |
 | **`tela` `dit=w4a8` + Spark** | **`11.8 GB`** | **`26.9 s`** | `132.5 s` | **`0.470`** | **`1.11 s`** |
+
+### Spectral Tracing (`--spectral`)
+
+`--spectral` implements [Spectral Tracing for Fast Diffusion](https://arxiv.org/abs/2612.12113) with [SPEED](https://arxiv.org/abs/2605.18736) DCT spectral noise expansion directly in C++20 and CUDA. Early noisy steps run at `0.65×` latent width and height, then lift cleanly to full resolution in 2D DCT frequency space before fine detail forms. It requires zero extra weights or calibration files, stacks directly on top of `--spark on`, and adds `+7` to `+9 MiB` VRAM.
+
+```bash
+tela render --prompt "..." --ref sheet.png --spark on --spectral -o out.mp4
+```
+
+Measured on RTX 4090 with default INT8 DiT and INT8 text encoder, 6-step Pika `lcm`, `--spark on`, `73` frames, and warm prompt cache:
+
+| Canonical Scene | Resolution · Audio | DiT OFF → ON | DiT Speedup | Total OFF → ON | Total Speedup | VRAM Δ |
+|---|---|---:|---:|---:|---:|---:|
+| **`1 · crush`** | `736×1312` · forced | `26.98 s → 21.23 s` | `−21.3%` · `1.27×` | `33.19 s → 27.43 s` | `−17.4%` · `1.21×` | `+9 MiB` |
+| **`2 · Night Car`** | `1120×864` · forced | `27.48 s → 21.89 s` | `−20.3%` · `1.26×` | `33.22 s → 27.74 s` | `−16.5%` · `1.20×` | `+9 MiB` |
+| **`3 · Milan Café`** | `736×1024` · generate | `13.36 s → 10.16 s` | `−24.0%` · `1.31×` | `17.11 s → 13.52 s` | `−21.0%` · `1.27×` | `+7 MiB` |
+| **`4 · Cara Bed Whisper`** | `736×1312` · generate | `18.06 s → 13.43 s` | `−25.6%` · `1.34×` | `22.15 s → 17.66 s` | `−20.3%` · `1.25×` | `+9 MiB` |
+| **Average** | **4 canonical scenes** | **21.47 s → 16.68 s** | **`−22.8%` · `1.30×`** | **26.42 s → 21.59 s** | **`−18.8%` · `1.23×`** | **`+8.5 MiB`** |
 
 ---
 
@@ -947,6 +965,7 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 | **SageAttention & SageAttention2** | [`arXiv:2410.02367`](https://arxiv.org/abs/2410.02367) · [`arXiv:2411.10958`](https://arxiv.org/abs/2411.10958) | Full-rate FP8 `mma.m16n8k32.f16.e4m3` P·V on `sm_89` and tile-median-centered INT8 P·V on `sm_86` |
 | **FlashAttention-2** | [`arXiv:2307.08691`](https://arxiv.org/abs/2307.08691) | `<48 KB` SMEM online-softmax tiled dense attention and block-sparse Stage-2 kernels |
 | **TeaCache & TaylorSeer** | [`arXiv:2411.19108`](https://arxiv.org/abs/2411.19108) · [`arXiv:2503.06923`](https://arxiv.org/abs/2503.06923) | Audio-safe `x0`-space step skipping and MMSE-damped feature forecasting for 25-step Euler |
+| **Spectral Tracing & SPEED** | [`arXiv:2612.12113`](https://arxiv.org/abs/2612.12113) · [`arXiv:2605.18736`](https://arxiv.org/abs/2605.18736) | Coarse-to-fine 2D DCT latent diffusion with spectral noise expansion via `--spectral` |
 | **RIFLEx** | [`arXiv:2502.15894`](https://arxiv.org/abs/2502.15894) | Training-free intrinsic-frequency RoPE extrapolation tested on 20 s and 25 s continuous speech |
 | **Decoding Without a Decoder · `pi-H3 1.5`** | [`arXiv:2611.22287`](https://arxiv.org/abs/2611.22287) · [Lakonik/pi-H3](https://huggingface.co/Lakonik/pi-H3) · [Lakonik/ComfyUI-piFlow](https://github.com/Lakonik/ComfyUI-piFlow) | Native C++/CUDA 8-block `SolH3DWDHead` plus `pi-H3 1.5` `piflow` schedule bypassing the 2.4B Video VAE |
 | **On-Policy Codec Distillation · `CodecOPSD`** | [`arXiv:2611.31184`](https://arxiv.org/abs/2611.31184) · [HikariDawn/CodecOPSD-H3-Ref2VA](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA) · [demo Space](https://huggingface.co/spaces/HikariDawn/CodecOPSD-H3-Ref2VA) · [Kiteretsu77/CodecOPSD](https://github.com/Kiteretsu77/CodecOPSD) | Optional `--ref-tokens codec`: H.264 motion-vector and residual pruning plus `:ref` LoRA |

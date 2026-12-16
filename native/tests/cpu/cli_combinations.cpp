@@ -714,8 +714,13 @@ void test_chinese_shots_inline_and_ref_help() {
     require(code == 0, "tela render --help failed: " + out);
     require(out.find("--ref <path>[:<size>|:match|:max][:w<range>]") != std::string::npos &&
                 out.find(":w<n>") != std::string::npos && out.find(":w<a>-<b>") != std::string::npos &&
-                out.find(":w<a>,<b>") != std::string::npos,
-            "tela render --help missing --ref :w<range> docs: " + out);
+                out.find(":w<a>,<b>") != std::string::npos &&
+                out.find("--spectral [off|on[:<delta>[:<min_scale>]]|fixed:<schedule>]") != std::string::npos &&
+                out.find("speed: --spark") != std::string::npos,
+            "tela render --help missing --ref :w<range> or --spectral docs: " + out);
+    const auto [sp_code, sp_out] = run_tela(bin, {"render", "--dry-run", "--spectral", "--prompt", "test"});
+    require(sp_code == 0 || sp_out.find("missing value for --spectral") == std::string::npos,
+            "bare --spectral must parse as on, got: " + sp_out);
   }
 
   std::printf("Chinese --shots/inline prompt and --ref :w<range> help tests ok\n");

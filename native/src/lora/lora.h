@@ -40,6 +40,7 @@ struct Linear {
   int base_rows = 0;
   BranchKind branch = BranchKind::kernel;
   bool has_bias = false;
+  int skip_in_cols = 0;
 };
 
 struct Alias {

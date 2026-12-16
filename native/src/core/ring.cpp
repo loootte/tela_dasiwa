@@ -128,12 +128,14 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
 
   unpin();
   auto& pinned_counter = os::detail::pinned_bytes_counter();
+  const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t pinned_now = pinned_counter.load(std::memory_order_relaxed);
   PinBudget budget{
       .span_bytes = span,
       .headroom_bytes = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes(),
-      .pinned_bytes = pinned_counter.load(std::memory_order_relaxed),
-      .pin_limit_bytes = os::host_pin_limit_bytes(),
-      .mem = os::host_mem_info(),
+      .pinned_bytes = pinned_now,
+      .pin_limit_bytes = os::host_pin_ceiling_bytes(mem, pinned_now),
+      .mem = mem,
       .residency = os::host_range_residency(data_ + start, span),
       .is_reserved = is_reserved_,
   };

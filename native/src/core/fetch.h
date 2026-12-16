@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -38,6 +39,7 @@ CivitaiAsset select_civitai_asset(std::string_view json_body, std::string_view v
 void verify_downloaded_file(const std::filesystem::path& path, std::string_view filename);
 std::filesystem::path resolve_url(std::string_view url, std::string_view folder,
                                   std::span<const parse::ModelRoot> roots, std::string_view role,
-                                  bool emit_log = true);
+                                  bool emit_log = true, int max_time_s = 0,
+                                  const std::atomic<bool>* cancel = nullptr);
 
 }

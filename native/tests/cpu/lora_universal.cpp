@@ -5,6 +5,7 @@
 #include "lora/lora.h"
 #include "lora_oracle.h"
 #include "models/common/horizon_basis.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
 
@@ -678,6 +679,180 @@ void test_warn_skip_and_fail_fast(const fs::path& dir, int& cases) {
   }
 }
 
+void test_skip_in_cols_fullwidth_adaln(const fs::path& dir, int& cases) {
+  const model::H3Linears h3 = model::linears_for(true, 1, 1);
+  constexpr int k_blk_adaln_rows = 6 * model::modalities * model::hidden;
+  constexpr int k_head_adaln_rows = 2 * model::hidden;
+  constexpr int k_qkv_rows = 3 * model::heads * model::head_dim;
+
+  {
+    StBuilder st;
+    st.add_zeros("transformer_blocks.0.adaln_proj.linear.lora_A.default.weight", Dtype::bf16,
+                 {32, model::k_time_out_dim});
+    st.add_zeros("transformer_blocks.0.adaln_proj.linear.lora_B.default.weight", Dtype::bf16,
+                 {k_blk_adaln_rows, 32});
+    st.add_scalar<float>("transformer_blocks.0.adaln_proj.linear.default.alpha", Dtype::f32, 32.f);
+    st.add_zeros("transformer_blocks.0.adaln_proj.linear.diff_b", Dtype::f32, {k_blk_adaln_rows});
+    st.add_zeros("norm_out.linear.lora_A.default.weight", Dtype::bf16, {32, model::k_time_out_dim});
+    st.add_zeros("norm_out.linear.lora_B.default.weight", Dtype::bf16, {k_head_adaln_rows, 32});
+    st.add_scalar<float>("norm_out.linear.alpha", Dtype::f32, 32.f);
+    st.add_zeros("transformer_blocks.0.attn.to_qkv.lora_A.default.weight", Dtype::bf16, {8, model::hidden});
+    st.add_zeros("transformer_blocks.0.attn.to_qkv.lora_B.default.weight", Dtype::bf16, {k_qkv_rows, 8});
+    const fs::path p = dir / "h3_peft_fullwidth_adaln.safetensors";
+    st.write(p);
+
+    const std::uint64_t want_skip_params = std::uint64_t(32) * model::k_time_out_dim +
+                                           std::uint64_t(k_blk_adaln_rows) * 32 + 1 + std::uint64_t(k_blk_adaln_rows) +
+                                           std::uint64_t(32) * model::k_time_out_dim +
+                                           std::uint64_t(k_head_adaln_rows) * 32 + 1;
+    for (lora::Apply apply : {lora::Apply::fold, lora::Apply::branch}) {
+      const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f, apply}}, h3.all, model::lora_policy());
+      const auto& s = stack.stats[0];
+      require(s.matched_adapters == 1 && s.skipped_tensors == 7 && s.skipped_params == want_skip_params &&
+                  s.skipped_samples.size() == 3,
+              "PEFT full-width AdaLN stats");
+      require(lora::has_entries(stack, apply, "blocks.0.attn.qkv_proj"), "PEFT valid qkv matched");
+      require(!lora::has_entries(stack, apply, "blocks.0.adaln_proj.linear"), "PEFT block AdaLN skipped");
+      require(!lora::has_bias_entries(stack, apply, "blocks.0.adaln_proj.linear"), "PEFT block AdaLN diff_b skipped");
+      require(!lora::has_entries(stack, apply, "final_layer.adaln_proj.linear"), "PEFT norm_out skipped");
+    }
+    ++cases;
+  }
+  {
+    StBuilder st;
+    st.add_zeros("diffusion_model.blocks.0.adaln_proj.linear.lora_down.weight", Dtype::bf16,
+                 {16, model::k_time_out_dim});
+    st.add_zeros("diffusion_model.blocks.0.adaln_proj.linear.lora_up.weight", Dtype::bf16, {k_blk_adaln_rows, 16});
+    st.add_scalar<float>("diffusion_model.blocks.0.adaln_proj.linear.alpha", Dtype::f32, 16.f);
+    st.add_zeros("diffusion_model.final_layer.adaln_proj.linear.lora_down.weight", Dtype::bf16,
+                 {16, model::k_time_out_dim});
+    st.add_zeros("diffusion_model.final_layer.adaln_proj.linear.lora_up.weight", Dtype::bf16, {k_head_adaln_rows, 16});
+    st.add_zeros("diffusion_model.blocks.0.mlp.fc2.lora_down.weight", Dtype::bf16, {8, model::ffn});
+    st.add_zeros("diffusion_model.blocks.0.mlp.fc2.lora_up.weight", Dtype::bf16, {model::hidden, 8});
+    const fs::path p = dir / "h3_comfy_fullwidth_adaln.safetensors";
+    st.write(p);
+
+    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, h3.all, model::lora_policy());
+    const auto& s = stack.stats[0];
+    require(s.matched_adapters == 1 && s.skipped_tensors == 5 && s.skipped_samples.size() == 3,
+            "ComfyUI full-width AdaLN stats");
+    require(lora::has_entries(stack, lora::Apply::fold, "blocks.0.mlp.fc2"), "ComfyUI fc2 matched");
+    require(!lora::has_entries(stack, lora::Apply::fold, "blocks.0.adaln_proj.linear"), "ComfyUI block AdaLN skipped");
+    require(!lora::has_entries(stack, lora::Apply::fold, "final_layer.adaln_proj.linear"),
+            "ComfyUI final AdaLN skipped");
+    ++cases;
+  }
+  {
+    const std::vector<lora::Linear> lins{
+        {"blocks.0.adaln_proj.linear", 32, model::curve_dim, 0, lora::BranchKind::kernel, true, model::k_time_out_dim},
+        {"blocks.0.attn.out_proj", 16, 16},
+    };
+    auto check_skipped = [&](const char* tag, auto&& fill_adaln, std::size_t want_skip) {
+      StBuilder st;
+      fill_adaln(st);
+      st.add_zeros("blocks.0.attn.out_proj.lora_A.weight", Dtype::bf16, {4, 16});
+      st.add_zeros("blocks.0.attn.out_proj.lora_B.weight", Dtype::bf16, {16, 4});
+      const fs::path p = dir / (std::string("skip_fw_") + tag + ".safetensors");
+      st.write(p);
+      for (lora::Apply apply : {lora::Apply::fold, lora::Apply::branch}) {
+        const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f, apply}}, lins);
+        require(stack.stats[0].matched_adapters == 1 && stack.stats[0].skipped_tensors == want_skip, tag);
+        require(!lora::has_entries(stack, apply, "blocks.0.adaln_proj.linear"), tag);
+        require(lora::has_entries(stack, apply, "blocks.0.attn.out_proj"), tag);
+      }
+    };
+    check_skipped("lokr_direct", [](StBuilder& st) {
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w1", Dtype::bf16, {4, 42});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w2", Dtype::bf16, {8, 64});
+    }, 2);
+    check_skipped("lokr_decomp", [](StBuilder& st) {
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w1_a", Dtype::bf16, {4, 2});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w1_b", Dtype::bf16, {2, 42});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w2_a", Dtype::bf16, {8, 4});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w2_b", Dtype::bf16, {4, 64});
+      st.add_scalar<float>("lycoris_blocks_0_adaln_proj_linear.alpha", Dtype::f32, 4.f);
+    }, 5);
+    check_skipped("lokr_tucker", [](StBuilder& st) {
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w1", Dtype::bf16, {4, 42});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_t2", Dtype::bf16, {2, 3, 1, 1});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w2_a", Dtype::bf16, {2, 8});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.lokr_w2_b", Dtype::bf16, {3, 64});
+    }, 4);
+    check_skipped("loha", [](StBuilder& st) {
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.hada_w1_a", Dtype::bf16, {32, 4});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.hada_w1_b", Dtype::bf16, {4, model::k_time_out_dim});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.hada_w2_a", Dtype::bf16, {32, 4});
+      st.add_zeros("lycoris_blocks_0_adaln_proj_linear.hada_w2_b", Dtype::bf16, {4, model::k_time_out_dim});
+    }, 4);
+    check_skipped("diff", [](StBuilder& st) {
+      st.add_zeros("blocks.0.adaln_proj.linear.diff", Dtype::bf16, {32, model::k_time_out_dim});
+    }, 1);
+    ++cases;
+  }
+  {
+    StBuilder st;
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_A.weight", Dtype::bf16, {8, model::curve_dim});
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_B.weight", Dtype::bf16, {k_blk_adaln_rows, 8});
+    st.add_zeros("norm_out.linear.lora_A.default.weight", Dtype::bf16, {8, model::curve_dim});
+    st.add_zeros("norm_out.linear.lora_B.default.weight", Dtype::bf16, {k_head_adaln_rows, 8});
+    const fs::path p = dir / "h3_curve_adaln_ok.safetensors";
+    st.write(p);
+
+    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, h3.all, model::lora_policy());
+    require(stack.stats[0].matched_adapters == 2 && stack.stats[0].skipped_tensors == 0, "curve-form AdaLN matches");
+    require(lora::has_entries(stack, lora::Apply::fold, "blocks.0.adaln_proj.linear"), "curve block AdaLN active");
+    require(lora::has_entries(stack, lora::Apply::fold, "final_layer.adaln_proj.linear"), "curve head AdaLN active");
+    ++cases;
+  }
+  {
+    StBuilder st;
+    st.add_zeros("final_layer.adaln_proj.linear.diff_b", Dtype::f32, {k_head_adaln_rows});
+    const fs::path p = dir / "h3_adaln_bias_only.safetensors";
+    st.write(p);
+    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, h3.all, model::lora_policy());
+    require(stack.stats[0].matched_adapters == 1 && stack.stats[0].skipped_tensors == 0 &&
+                lora::has_bias_entries(stack, lora::Apply::fold, "final_layer.adaln_proj.linear"),
+            "bias-only AdaLN diff_b still applies");
+    ++cases;
+  }
+  {
+    StBuilder st;
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_A.weight", Dtype::bf16, {16, 1024});
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_B.weight", Dtype::bf16, {k_blk_adaln_rows, 16});
+    st.add_zeros("blocks.0.attn.out_proj.lora_A.weight", Dtype::bf16, {4, model::heads * model::head_dim});
+    st.add_zeros("blocks.0.attn.out_proj.lora_B.weight", Dtype::bf16, {model::hidden, 4});
+    const fs::path p = dir / "h3_wrong_width_adaln.safetensors";
+    st.write(p);
+    require(fails_with([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, h3.all, model::lora_policy()); },
+                       "expected [rank, 8]"),
+            "wrong-width AdaLN still throws");
+
+    StBuilder st_inc;
+    st_inc.add_zeros("blocks.0.adaln_proj.linear.lora_A.weight", Dtype::bf16, {32, model::k_time_out_dim});
+    const fs::path p_inc = dir / "h3_incomplete_fw_adaln.safetensors";
+    st_inc.write(p_inc);
+    require(fails_with([&] { (void)lora::open(std::array{lora::File{p_inc, 1.f}}, h3.all, model::lora_policy()); },
+                       "incomplete LoRA pair"),
+            "incomplete full-width AdaLN still throws");
+    ++cases;
+  }
+  {
+    StBuilder st;
+    st.add_zeros("transformer_blocks.0.adaln_proj.linear.lora_A.default.weight", Dtype::bf16,
+                 {32, model::k_time_out_dim});
+    st.add_zeros("transformer_blocks.0.adaln_proj.linear.lora_B.default.weight", Dtype::bf16,
+                 {k_blk_adaln_rows, 32});
+    st.add_zeros("norm_out.linear.lora_A.default.weight", Dtype::bf16, {32, model::k_time_out_dim});
+    st.add_zeros("norm_out.linear.lora_B.default.weight", Dtype::bf16, {k_head_adaln_rows, 32});
+    const fs::path p = dir / "h3_adaln_only_fullwidth.safetensors";
+    st.write(p);
+    require(fails_with([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, h3.all, model::lora_policy()); },
+                       "0 adapter tensors matched"),
+            "AdaLN-only full-width LoRA throws 0-match");
+    ++cases;
+  }
+}
+
 void test_concurrent_open_tsan(const fs::path& dir) {
   Rng rng(808);
   constexpr int R = 4, M = 32, K = 32;
@@ -716,7 +891,8 @@ int main() {
     test_lycoris_lokr_loha_dora_diff(scratch.dir, cases);
     test_dtypes_and_alpha_encodings(scratch.dir, cases);
     test_warn_skip_and_fail_fast(scratch.dir, cases);
+    test_skip_in_cols_fullwidth_adaln(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 49, "expected 49 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 56, "expected 56 CPU matrix cases, ran " + std::to_string(cases));
   });
 }

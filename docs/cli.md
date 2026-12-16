@@ -883,11 +883,14 @@ tela quantize --format int4 --in base_int8.safetensors \
 | `GET /v1/models` | sync | List installed H3/Viggle `.safetensors` checkpoints in `$TELA_MODELS/diffusion_models/` |
 | `GET /v1/models/{id}` | sync | Inspect a single installed checkpoint card |
 | `GET /v1/refmods` | sync | List available `refmods/*.safetensors` bundles (`object: "list"`, `data[].id`); requires `Authorization: Bearer <api-key>` when `--api-key` is set, returns `405 Allow: GET` on other methods |
-| `POST /v1/images/generations` | sync | OpenAI image generation (`prompt`, `size`, `model`, `response_format` `b64_json`/`url`, `seed`, `steps`, `cfg`, `quant`) |
-| `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` data URI or file) reference-conditioned image edit; accepts structured refs, top-level `inpaint_mask` and `mask_invert`/`mask_grow`/`mask_feather` (0–256) |
-| `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); accepts structured `refs[]` and top-level `mask`/`inpaint_mask` + modifiers; returns `{"id":"vid_...","object":"video","status":"queued",...}` |
-| `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `elapsed_s`, and `error` |
-| `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes |
+| `POST /v1/images/generations` | sync | OpenAI image generation (`prompt`, `size`, `model`, `n` `1..10`, `response_format` `b64_json`/`url`, `output_format` `png`/`jpeg`/`webp`, `output_compression` `0..100`, `seed`, `steps`, `cfg`, `quant`) |
+| `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` data URI or file upload) reference-conditioned image edit (`n` `1..10`, `output_compression` `0..100`); accepts structured refs, top-level `inpaint_mask` and `mask_invert`/`mask_grow`/`mask_feather` (0–256) |
+| `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
+| `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); accepts `input_reference`, structured `refs[]`, media upload options, and top-level `mask`/`inpaint_mask` + modifiers; returns `{"id":"vid_...","object":"video","status":"queued",...}` |
+| `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional geometry/duration/model overrides); attaches the source MP4 and sets `remixed_from_video_id` |
+| `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `prompt`, `elapsed_s`, and `error` (emits `openai-poll-after-ms: 1000` while active) |
+| `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
+| `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes (`400 video_failed` if failed, `409` with `x-should-retry: false` while still running) |
 | `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
 | `POST /render` *(deprecated)* | sync | 1-release compatibility shim forwarding into the same handler (`Deprecation: true` header) |
 
@@ -1082,6 +1085,7 @@ python3 tools/calibrate_plato_key.py \
 | `--dub <video\|off>` | off | Dub a video with generated audio: locks 100% of the source video latents (`mask_video = 0`), defaults to `--audio generate`, skips the DiT video final head and Video VAE decode, decodes only BigVGAN audio, and losslessly remuxes (`-c:v copy`) the source video bitstream with the new audio (audio-only extensions like `.wav`/`.flac`/`.mp3` write the generated audio directly; pass `off`/`none` to clear) |
 | `--guidance <spec>` | `linear` | Comma-separated composable CFG stages (`off`/`linear`, `zero-star[:zero-init]`, `apg[:eta[:norm_thresh[:momentum]]]`, `tcfg`, `norm=<strength>[:pre\|:post]`, e.g. `zero-star,tcfg,norm=1.0`); requires `--cfg > 1.0`. Video and audio streams are reduced independently |
 | `--slg <spec>` | `off` | Skip-Layer Guidance DiT block indices/ranges (`0..49`, e.g. `7,8,9` or `7..9`) with optional modifiers `:scale=<f>` (default `3.0`), `:range=<a..b>` (default `0.01..0.15`), and `:rescale=<0..1>` (default `0.0`); `off` disables |
+| `--spectral [off\|on[:<delta>[:<min_scale>]]\|fixed:<schedule>]` | `off` | Spectral Tracing coarse-to-fine latent resolution schedule for latent sides up to 512. Bare `--spectral` is equivalent to `--spectral on`. `on` picks each stage size online from a spectral power law, where `delta` is the noise-floor threshold between 0 and 1, default `0.01`, and `min_scale` is `0` for auto or a fraction up to `1`. `fixed:<schedule>` follows explicit `HxW@step` stages like `fixed:30x52@0,46x80@2` or `scale@step` stages like `fixed:0.65@0,1.0@2`. Supported samplers are `lcm`, `euler`, `piflow`, `res_multistep`, and `dpmpp_2m`. Also accepted over HTTP JSON in `tela serve` as `"spectral": true`, `false`, `"on"`, or `"fixed:..."` and advertised in `GET /v1/models` under `capabilities.spectral`. Cannot be combined with `--window-frames`, `--remake`, `--dub`, `--extend`, `--guidance` stages, `--slg`, `--diff-diffusion on`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, or `--resume-step`. |
 | `--first-frame <path>` | off | Opening keyframe image (`frame_index = 0`), center-cropped to canvas aspect; requires video (`--frames >= 5`); combines with `--ref` images/videos, `--remake`, and non-colliding `--pins` |
 | `--last-frame <path>` | off | Closing keyframe image (`frame_index = frames - 1`), center-cropped to canvas aspect; pass same file as `--first-frame` for a seamless loop; combines with `--ref` images/videos, `--remake`, and non-colliding `--pins` |
 | `--remake <on\|off>` | `off` (`on` in `--preset viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (text-only 2 fps Qwen3-VL conditioning, 1:1 cover-cropped guide unless `:Xmp` is specified on `--ref`, `[guide, sheets]` ref order, held clean target audio); requires explicit `--checkpoint` |
@@ -1137,9 +1141,16 @@ python3 tools/calibrate_plato_key.py \
 | `--window-overlap <N>` | `0` | Context window overlap in frames such as `39`; converted to latent ticks and clamped to `[5, win_t - 5]` (`win_t` = the snapped window); `0` derives the stride automatically |
 | `--window-blend <mode>` | `auto` | Overlap blend mode: `auto` (picks `pin` for T2V/I2V and `average` for guided V2V), `warmup[:steps[:carry]]` (e.g. `warmup:4:5` sequential warm-up + joint MultiDiffusion polish), `pin[:carry]`, or `average` |
 | `--window-rope <mode>` | `local` | Window RoPE mode: `local` or `global` |
-| `--preview <mode>` | `auto` | Live CLI HUD: `auto` on TTY, `on`, or `off` |
+| `--preview <mode\|path>[:fps=<N>]` | `auto` | Live CLI HUD & neural H3 preview: `auto` (HUD on TTY; uses `taeh3_decoder_int8.safetensors` or stock `taeh3.safetensors` from `vae_approx/` or `vae/`, auto-downloads the compact 9.9 MB MIT `taeh3_decoder_int8.safetensors` once when online unless `--offline`/`TELA_OFFLINE=1`/`--dub`/`tela serve`, and falls back silently to fast linear preview if unavailable), `on` (force HUD on even non-TTY; same auto-discovery/download + linear fallback), `vae` (force HUD on and require TAEH3, auto-downloading if online or failing cleanly if unavailable), `linear` (force HUD on using fast linear projection only, never downloads), `off`/`0`/`false`/`none` (disable preview completely), or an explicit `<path>` (filename, local path, or `https://huggingface.co/...` / `hf://...` URL; accepts both `I8 + *_scale` and `F16`/`BF16`/`F32` checkpoints). Append `:fps=<N>` in `(0, 24]` or `:fps=full` on `auto`, `on`, `vae`, or `<path>` (e.g. `auto:fps=12`, `vae:fps=6`, `taeh3.safetensors:fps=12`; rejected on `off`/`linear`) |
 | `--preview-scale <factor>` | `1` | Scale the live still or animated preview to fit the terminal. Also scales the final Kitty image’s 256-pixel longest-edge limit. For example, `--preview-scale 2` allows up to 512 pixels. Accepts `0.5` through `4`. |
 | `--device <idx>` | `0` | CUDA GPU index |
+
+Spectral Tracing example for a 28-step Euler H3 still starting at `0.65` latent scale and growing to full size:
+
+```bash
+tela render --sampler euler --steps 28 --size 1536x2048 --frames 1 --spectral on \
+  --prompt "a portrait in soft window light" -o out.png
+```
 
 ---
 

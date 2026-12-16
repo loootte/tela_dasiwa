@@ -114,4 +114,18 @@ int tela_get_audio_latent(const tela_engine* engine, const float** data, size_t*
   return 0;
 }
 
+int tela_get_preview_frames(const tela_engine* engine, const uint8_t** rgb, int* frame_count,
+                            int* width, int* height, float* fps) {
+  if (!engine || !rgb) {
+    return guarded(open_error, [] { throw std::runtime_error("tela_get_preview_frames: engine and rgb must not be NULL"); });
+  }
+  const tela::engine::PreviewFramesView view = engine->pipeline ? engine->pipeline->preview_frames() : tela::engine::PreviewFramesView{};
+  *rgb = view.rgb;
+  if (frame_count) *frame_count = view.frame_count;
+  if (width) *width = view.width;
+  if (height) *height = view.height;
+  if (fps) *fps = view.fps;
+  return 0;
+}
+
 }

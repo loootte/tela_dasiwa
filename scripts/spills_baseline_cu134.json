@@ -1,0 +1,18 @@
+{
+  "generated_from": "Release cu134 spill audit of v0.5.22 (Linux, CUDA 13.4, run 49659771667); see docs/PERF_ENGINEERING.md §5",
+  "note": "Known CUDA 13.4 hot spills blocked on Blackwell hardware, not code. CUDA 13.4 eliminated all 17 cu128 baseline spills and leaves 1 Blackwell sm_120 entry in fp4_dense_120a.cu.",
+  "entries": [
+    {
+      "arch": "sm_120",
+      "source": "src/kernels/attn/fp4_dense_120a.cu",
+      "name": "tela::attn::attend_dense_fp4_kernel<(tela::attn::Fp4PvMode)0, 8, 3>",
+      "mangled_stem": "_ZN4tela4attn23attend_dense_fp4_kernelILNS0_9Fp4PvModeE0ELi8ELi3EEEvNS0_14Fp4DenseParamsE",
+      "stl": 4,
+      "ldl": 5,
+      "stack": 16,
+      "local": 0,
+      "regs": 128,
+      "max_regs": 128
+    }
+  ]
+}
