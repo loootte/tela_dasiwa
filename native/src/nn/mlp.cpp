@@ -1,6 +1,7 @@
 #include "nn/mlp.h"
 
 #include "core/perf.h"
+#include "kernels/linear/asym_w4a8.h"
 #include "kernels/norm/norm.h"
 #include "lora/lora.h"
 
@@ -172,6 +173,10 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
             ? c.alloc_ws(lora::branch_scratch_bytes(fc2.branch, n, fc2.in_features(), fc2_in_kind, fuse_fc2_gate,
                                                     fc2.out_features()))
             : Workspace{};
+    const auto fc1_epi = use_fused_swiglu ? linear::int8_cb4::Epilogue::swiglu : linear::int8_cb4::Epilogue::plain;
+    const auto fc2_epi = fuse_fc2_gate ? linear::int8_cb4::Epilogue::gate : linear::int8_cb4::Epilogue::plain;
+    auto fc1_cb4 = c.alloc_ws(detail::cb4_scratch_bytes(fc1, fc1_epi));
+    auto fc2_cb4 = c.alloc_ws(detail::cb4_scratch_bytes(fc2, fc2_epi));
     if (c.is_measuring()) continue;
 
     const auto fc1_in = detail::prep_linear_in(fc1, c, norm_mode, rms, ada, x_in, h_mut, local,
@@ -215,7 +220,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                            k_max_fused_branches, c.stream);
         linear::nvfp4::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1.path, br, n_br);
       } else {
-        linear::multiply_swiglu(fc1.format, fc1.path, fc1_in.coded, fc1.w, act_buf.data, c.stream);
+        linear::multiply_swiglu(fc1.format, fc1.path, fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1_cb4.data);
       }
       if (c.tap.active()) c.tap.emit(hooks.tap_fc1_slot + 1, act_buf, chunk_r0, c.stream);
       fc2_in = linear::quantize(fc2.format, fc2.path, linear::Input::plain, act_buf.data, n,
@@ -229,7 +234,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                                                             : k_off_post_input;
         perf::state().record_fusion("swiglu_quant", false, sq_reason);
       }
-      linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
+      linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream, fc1_cb4.data);
       const bool branch_act = need_sw_strip && !chunk_post_fc1 && fc1.has_branch() &&
                               lora::try_branch_swiglu(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_out.data,
                                                       act_buf.data, fc1_br_ws.data, c.stream, fc1.out_features());
@@ -259,7 +264,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     detail::finish_linear_out(fc2, c, out_mode, fc2_in, fc2_plain, fc2_in_kind, fc2_br_ws, y_out,
                               h_mut, gate_out, fc2_y_tmp, fuse_fc2_gate,
                               chunk_post_fc2 ? hooks.post_fc2 : nullptr, hooks.post_ctx,
-                              hooks.post_begin, hooks.post_end, local, chunk_r0, n);
+                              hooks.post_begin, hooks.post_end, local, chunk_r0, n, fc2_cb4.data);
   }
 }
 

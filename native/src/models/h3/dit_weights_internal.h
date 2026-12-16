@@ -50,6 +50,8 @@ struct Load {
   mutable std::size_t overlay_hits = 0;
   float* values = nullptr;
   void* stage = nullptr;
+  linear::AsymMode asym = linear::AsymMode::int8;
+  int cc = 0;
   void* factors = nullptr;
   void* fold_scratch = nullptr;
   std::size_t fold_scratch_bytes = 0;

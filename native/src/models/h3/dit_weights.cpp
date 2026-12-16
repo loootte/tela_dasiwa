@@ -5,7 +5,6 @@
 #include "models/common/quantize.h"
 
 #include "core/bump.h"
-#include "kernels/common/launch.cuh"
 #include "kernels/linear/asym_w4a8.h"
 #include "core/check.h"
 #include "core/log.h"
@@ -22,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -333,6 +333,18 @@ void drain_uploader(const Load& l) {
   if (l.uploader) l.uploader->drain();
 }
 
+void sync_ephemeral_upload(const Load& l) {
+  if (!l.uploader && !l.block_host_direct) gpu::sync_setup(l.stream);
+}
+
+void upload_original_domain(const Load& l, const Safetensors& file, std::string_view stem, const quant::AsymLayer& layer,
+                            const lora::Linear& linear) {
+  std::vector<float> host(std::size_t(linear.rows) * std::size_t(linear.cols));
+  quant::expand_asym_original(file, stem, layer, linear.rows, linear.cols, host.data());
+  upload(l, l.values, host.data(), host.size() * sizeof(float));
+  sync_ephemeral_upload(l);
+}
+
 const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count, std::string_view lora_key) {
   return upload_bias_with_fold(l, name, count, lora_key, true, false);
 }
@@ -387,19 +399,20 @@ Format hold_asym(const Load& l, const lora::Linear& linear, Format stored, Forma
   if (stored != Format::int8_cb4) return target;
   if (target != Format::int8)
     throw std::runtime_error(l.path.string() + ": " + linear.key +
-                             " is asym_w4a8_int8. Use the default --quant dit=int8, or "
-                             "--quant dit=asym_w4a8:int8|chunk|fused. dit=w4a8 is tela's own INT4 path.");
+                             " is asym_w4a8_int8. Use --quant dit=int8, dit=asym_w4a8:int8, "
+                             "dit=asym_w4a8:chunk, dit=asym_w4a8:fused, dit=cb4, or dit=cb4-chunk. "
+                             "dit=w4a8 is tela's own INT4 path.");
   const char* why = nullptr;
   Format hold = Format::int8_cb4;
   if (lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0) {
     hold = Format::int8;
-    why = "fold LoRA uses phase 1";
-  } else if (linear::int8_cb4::runtime() == linear::int8_cb4::Runtime::int8) {
+    why = "fold LoRA expands to grouped INT8";
+  } else if (l.asym == linear::AsymMode::int8) {
     hold = Format::int8;
-    why = "phase 1";
-  } else if (kernels::device_cc() < 80) {
+    why = "grouped INT8";
+  } else if (l.cc < 80) {
     hold = Format::int8;
-    why = "sm<80 falls back to phase 1";
+    why = "compute capability below 8.0";
   } else if ((linear.cols % 128) != 0) {
     hold = Format::int8;
     why = "K is not a multiple of 128";
@@ -411,22 +424,19 @@ Format hold_asym(const Load& l, const lora::Linear& linear, Format stored, Forma
       hold = Format::int8;
       why = "missing quant metadata";
     } else {
-      quant::expect_asym_tensors(*res.file, stem, *layer, linear.rows, linear.cols);
-      if (!layer->s_rel_fp8 || layer->group_size != 16) {
+      const TensorView& rel = res.file->at(stem + ".weight_s_rel");
+      if (rel.dtype != Dtype::f8_e4m3 || layer->group_size != 16) {
         hold = Format::int8;
         why = "packed runtime needs FP8 s_rel and group_size 16";
       }
     }
   }
-  static bool logged = false;
-  if (!logged) {
-    logged = true;
-    const auto mode = linear::int8_cb4::runtime();
-    log("dit_load", std::format("asym_w4a8_int8 mode={} hold={}{}",
-                                linear::int8_cb4::runtime_name(mode),
+  static std::once_flag logged;
+  std::call_once(logged, [&] {
+    log("dit_load", std::format("asym_w4a8_int8 mode={} hold={}{}", linear::asym_mode_name(l.asym),
                                 hold == Format::int8_cb4 ? "packed" : "int8",
                                 why ? std::string(" (") + why + ")" : std::string()));
-  }
+  });
   return hold;
 }
 
@@ -469,12 +479,16 @@ linear::Weight load_asym_w4a8(const Load& l, const lora::Linear& linear, Format 
     throw std::runtime_error(res.path->string() + ": " + stem + " lost its asym_w4a8_int8 metadata");
   if (res.swap_row_halves)
     throw std::runtime_error(stem + ": asym_w4a8_int8 does not support row-half swaps");
-  quant::expect_asym_tensors(*res.file, stem, *layer, linear.rows, linear.cols);
+  const TensorView& rel = res.file->at(stem + ".weight_s_rel");
+  if (rel.dtype == Dtype::f8_e4m3) layer->s_rel_fp8 = true;
+  else if (rel.dtype == Dtype::f32) layer->s_rel_fp8 = false;
+  else
+    throw std::runtime_error(stem + ".weight_s_rel must be F8_E4M3 or F32");
   if (patched || target == Format::int8) {
     if (patched) {
       if (!l.values)
         throw std::runtime_error(linear.key + ": fold of asym_w4a8_int8 needs the FP32 value scratch");
-      quant::expand_asym_original(*res.file, stem, *layer, linear.rows, linear.cols, l.values);
+      upload_original_domain(l, *res.file, stem, *layer, linear);
       const std::vector<lora::Factors> factors =
           lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
       if (!factors.empty())
@@ -494,16 +508,19 @@ linear::Weight load_asym_w4a8(const Load& l, const lora::Linear& linear, Format 
                     linear.cols);
     upload(l, out.codes, codes.data(), codes.size());
     upload(l, out.scale, scale.data(), scale.size() * sizeof(float));
+    sync_ephemeral_upload(l);
     return out;
   }
   quant::AsymPacked packed;
   quant::read_asym_packed(*res.file, stem, *layer, linear.rows, linear.cols, packed);
   void* mem = l.alloc(linear::weight_bytes(Format::int8_cb4, linear.rows, linear.cols));
   linear::Weight out = linear::int8_cb4::place(mem, linear.rows, linear.cols);
+  out.asym = l.asym;
   upload(l, out.codes, packed.codes.data(), packed.codes.size());
   upload(l, const_cast<std::uint8_t*>(out.block_scale), packed.s_rel.data(), packed.s_rel.size());
   upload(l, out.scale, packed.s_channel.data(), packed.s_channel.size() * sizeof(float));
   upload(l, const_cast<std::int8_t*>(out.codebook_lut), packed.lut.data(), packed.lut.size());
+  sync_ephemeral_upload(l);
   return out;
 }
 
@@ -528,8 +545,11 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear) {
     const std::string stem = linear_stem(l, linear, &res);
     auto layer = quant::find_asym_layer(asym_catalog_for(l, *res.file), *res.file, stem);
     if (!layer) throw std::runtime_error(linear.key + ": missing asym_w4a8_int8 metadata");
-    quant::expect_asym_tensors(*res.file, stem, *layer, linear.rows, linear.cols);
-    quant::expand_asym_original(*res.file, stem, *layer, linear.rows, linear.cols, l.values);
+    const TensorView& rel = res.file->at(stem + ".weight_s_rel");
+    if (rel.dtype == Dtype::f8_e4m3) layer->s_rel_fp8 = true;
+    else if (rel.dtype == Dtype::f32) layer->s_rel_fp8 = false;
+    else throw std::runtime_error(stem + ".weight_s_rel must be F8_E4M3 or F32");
+    upload_original_domain(l, *res.file, stem, *layer, linear);
     const std::vector<lora::Factors> factors =
         lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
     if (!factors.empty())
@@ -982,19 +1002,6 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
     block_fmt.fill(target);
     detail::fill_block_runtime(l, blk_gemms, target, self_contained_w4a4 || self_contained_nvfp4, runtime_fmt);
     for (int i = 0; i < block_count; ++i) block_fmt[std::size_t(i)] = runtime_fmt[std::size_t(i) * 4];
-    if (!self_contained_w4a4 && !self_contained_nvfp4) {
-      std::size_t ws = 0;
-      for (std::size_t idx = 0; idx < runtime_fmt.size(); ++idx) {
-        if (runtime_fmt[idx] != Format::int8_cb4) continue;
-        const lora::Linear& lin = blk_gemms[idx];
-        const int slot = static_cast<int>(idx % 4);
-        const linear::int8_cb4::Epilogue epi = slot == 0   ? linear::int8_cb4::Epilogue::plain
-                                               : slot == 2 ? linear::int8_cb4::Epilogue::swiglu
-                                                           : linear::int8_cb4::Epilogue::gate;
-        ws = std::max(ws, linear::int8_cb4::scratch_bytes(lin.rows, lin.cols, epi));
-      }
-      if (ws > 0) linear::int8_cb4::reserve_workspace(ws);
-    }
     constexpr std::size_t k_fold_gemm_scratch = std::size_t(64) << 20;
     const std::size_t fold_gemm_bytes = plan.blk_factor_bytes > 0 ? k_fold_gemm_scratch : 0;
     const std::size_t fold_scratch =
@@ -1078,6 +1085,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   PinnedUploader uploader("dit_uploader_unpinned");
   detail::Load l =
       detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
+  l.asym = model.profile.precision.asym;
+  l.cc = model.profile.facts.cc;
   if (model.graph_cache) model.graph_cache->clear();
   l.checkpoint_owner = std::move(owner);
   l.spill_dir = w4a4.spill_dir;

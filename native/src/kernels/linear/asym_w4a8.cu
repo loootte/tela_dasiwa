@@ -1,8 +1,8 @@
 #include "kernels/linear/asym_w4a8.h"
 
 #include "core/check.h"
-#include "core/log.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/linear/asym_w4a8_common.cuh"
@@ -23,23 +23,6 @@ constexpr int k_bk = 128;
 constexpr int k_nt = 256;
 constexpr int k_wstride = 80;
 
-struct Blob {
-  void* ptr = nullptr;
-  std::size_t bytes = 0;
-};
-
-Blob g_blob;
-
-bool capturing(cudaStream_t stream) {
-  if (!stream) return false;
-  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-  if (cudaStreamGetCaptureInfo(stream, &status, nullptr) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return false;
-  }
-  return status == cudaStreamCaptureStatusActive;
-}
-
 struct Parts {
   std::int8_t* codes = nullptr;
   float* scales = nullptr;
@@ -47,8 +30,10 @@ struct Parts {
   __nv_bfloat16* ytmp = nullptr;
 };
 
-Parts split_workspace(std::size_t code_elems, std::size_t scale_rows, std::size_t ytmp_elems) {
-  auto* p = static_cast<std::byte*>(g_blob.ptr);
+Parts split_workspace(void* base, std::size_t bytes, std::size_t code_elems, std::size_t scale_rows,
+                      std::size_t ytmp_elems) {
+  if (!base) throw std::invalid_argument("int8_cb4: null decode scratch");
+  auto* p = static_cast<std::byte*>(base);
   Parts out;
   out.codes = reinterpret_cast<std::int8_t*>(p);
   p += round_up(code_elems, std::size_t(256));
@@ -57,26 +42,14 @@ Parts split_workspace(std::size_t code_elems, std::size_t scale_rows, std::size_
   out.bias = reinterpret_cast<__nv_bfloat16*>(p);
   p += round_up(scale_rows * sizeof(__nv_bfloat16), std::size_t(256));
   out.ytmp = reinterpret_cast<__nv_bfloat16*>(p);
-  const auto used = static_cast<std::size_t>(p - static_cast<std::byte*>(g_blob.ptr)) +
+  const auto used = static_cast<std::size_t>(p - static_cast<std::byte*>(base)) +
                     round_up(ytmp_elems * sizeof(__nv_bfloat16), std::size_t(256));
-  if (used > g_blob.bytes)
-    throw std::runtime_error("int8_cb4 workspace is too small for this layer");
+  if (used > bytes) throw std::runtime_error("int8_cb4 decode scratch is too small for this layer");
   return out;
 }
 
-void ensure_workspace(cudaStream_t stream, std::size_t bytes) {
-  if (g_blob.bytes >= bytes) return;
-  if (capturing(stream))
-    throw std::runtime_error(
-        "int8_cb4 decode workspace is smaller than this layer during CUDA graph capture; reserve it at load");
-  if (g_blob.ptr) {
-    CUDA_CHECK(cudaFree(g_blob.ptr));
-    g_blob.ptr = nullptr;
-    g_blob.bytes = 0;
-  }
-  if (bytes == 0) return;
-  CUDA_CHECK(cudaMalloc(&g_blob.ptr, bytes));
-  g_blob.bytes = bytes;
+bool aligned_to(const void* p, std::uintptr_t n) noexcept {
+  return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & (n - 1u)) == 0;
 }
 
 __global__ void decode_kernel(const std::uint8_t* __restrict__ packed, const std::uint8_t* __restrict__ s_rel,
@@ -160,7 +133,10 @@ Weight int8_view(std::int8_t* codes, const float* scale, const __nv_bfloat16* bi
   return w;
 }
 
-void check_packed(const Coded& x, const Weight& w, const char* what) {
+void check_packed(const Coded& x, const Weight& w, const void* y, const char* what) {
+  if (w.rows <= 0) throw std::invalid_argument(std::string(what) + ": weight rows must be positive");
+  if (x.rows < 0) throw std::invalid_argument(std::string(what) + ": activation rows must be non-negative");
+  if (x.rows > 0 && y == nullptr) throw std::invalid_argument(std::string(what) + ": null output");
   if (x.cols != w.cols)
     throw std::runtime_error(std::string(what) + ": activations have " + std::to_string(x.cols) +
                              " columns, the weight " + std::to_string(w.cols));
@@ -168,15 +144,20 @@ void check_packed(const Coded& x, const Weight& w, const char* what) {
     throw std::invalid_argument(std::string(what) + ": packed weight is missing codes, s_rel, s_channel, or LUT");
   if (w.cols <= 0 || (w.cols % 16) != 0)
     throw std::invalid_argument(std::string(what) + ": K must be a positive multiple of 16");
+  if (!aligned_to(w.codes, 16) || !aligned_to(w.codebook_lut, 16) || !aligned_to(w.block_scale, 8))
+    throw std::invalid_argument(std::string(what) + ": codes and LUT must be 16-byte aligned and s_rel 8-byte aligned");
+  if (x.rows > 0 && (!x.codes || !x.scale || !aligned_to(x.codes, 16)))
+    throw std::invalid_argument(std::string(what) + ": activation codes must be non-null and 16-byte aligned");
 }
 
-void multiply_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
-  check_packed(x, w, "int8_cb4 multiply");
+void multiply_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, void* scratch, cudaStream_t stream) {
+  check_packed(x, w, y, "int8_cb4 multiply");
   if (x.rows == 0) return;
   const int nc = chunk_of(w.rows);
   const int mc_cap = k_m_chunk;
-  ensure_workspace(stream, scratch_bytes(w.rows, w.cols, Epilogue::plain));
-  const Parts ws = split_workspace(static_cast<std::size_t>(nc) * w.cols, 0, static_cast<std::size_t>(mc_cap) * nc);
+  const std::size_t need = scratch_bytes(w.rows, w.cols, Epilogue::plain);
+  const Parts ws = split_workspace(scratch, need, static_cast<std::size_t>(nc) * w.cols, 0,
+                                   static_cast<std::size_t>(mc_cap) * nc);
   for (int m0 = 0; m0 < x.rows; m0 += mc_cap) {
     const int mc = std::min(mc_cap, x.rows - m0);
     const Coded xs = slice_m(x, m0, mc);
@@ -190,17 +171,17 @@ void multiply_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStr
   }
 }
 
-void multiply_swiglu_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
-  check_packed(x, w, "int8_cb4 multiply_swiglu");
+void multiply_swiglu_chunked(const Coded& x, const Weight& w, __nv_bfloat16* y, void* scratch, cudaStream_t stream) {
+  check_packed(x, w, y, "int8_cb4 multiply_swiglu");
   if (w.rows % 2 != 0) throw std::invalid_argument("int8_cb4 multiply_swiglu: weight rows must be even");
   if (x.rows == 0) return;
   const int half = w.rows / 2;
   const int hc = chunk_of(half);
   if (hc <= 0 || (hc * 2) % 256 != 0)
     throw std::invalid_argument("int8_cb4 multiply_swiglu: hidden width must be a multiple of 128");
-  ensure_workspace(stream, scratch_bytes(w.rows, w.cols, Epilogue::swiglu));
-  const Parts ws = split_workspace(static_cast<std::size_t>(hc) * 2 * w.cols, static_cast<std::size_t>(hc) * 2,
-                                   static_cast<std::size_t>(k_m_chunk) * hc);
+  const std::size_t need = scratch_bytes(w.rows, w.cols, Epilogue::swiglu);
+  const Parts ws = split_workspace(scratch, need, static_cast<std::size_t>(hc) * 2 * w.cols,
+                                   static_cast<std::size_t>(hc) * 2, static_cast<std::size_t>(k_m_chunk) * hc);
   for (int m0 = 0; m0 < x.rows; m0 += k_m_chunk) {
     const int mc = std::min(k_m_chunk, x.rows - m0);
     const Coded xs = slice_m(x, m0, mc);
@@ -381,15 +362,13 @@ __global__ void __launch_bounds__(k_nt, 2) cb4_gemm_kernel(const GemmParams g) {
   }
 }
 
-bool fused_ok(const Weight& w) {
-  return runtime() == Runtime::fused && device_cc() >= 80 && w.cols > 0 && (w.cols % 128) == 0 && w.codes &&
-         w.block_scale && w.scale && w.codebook_lut;
+bool fused_shape(const Weight& w) {
+  return w.asym == AsymMode::fused && device_cc() >= 80 && w.cols > 0 && (w.cols % 128) == 0;
 }
 
 void multiply_fused(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
-  check_packed(x, w, "int8_cb4 fused multiply");
+  check_packed(x, w, y, "int8_cb4 fused multiply");
   if (x.rows == 0) return;
-  if (!x.codes || !x.scale) throw std::invalid_argument("int8_cb4 fused multiply: null activation");
   const GemmParams g{static_cast<const std::int8_t*>(x.codes),
                      x.scale,
                      static_cast<const std::uint8_t*>(w.codes),
@@ -411,41 +390,27 @@ void multiply_fused(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStrea
   CUDA_CHECK(cudaGetLastError());
 }
 
-void note_fused_fallback() {
-  static bool once = false;
-  if (once) return;
-  once = true;
-  log("dit", "asym_w4a8 fused GEMM fell back to chunked INT8 (phase 2a) for a layer that is not sm_80+ or K%128");
 }
 
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch) {
+  if (fused_shape(w)) return multiply_fused(x, w, y, stream);
+  if (w.asym == AsymMode::fused)
+    perf::state().note("asym_w4a8_fused", "chunked_int8");
+  multiply_chunked(x, w, y, scratch, stream);
 }
 
-void reserve_workspace(std::size_t bytes) { ensure_workspace(nullptr, bytes); }
-
-void release_workspace() noexcept {
-  if (g_blob.ptr) cudaFree(g_blob.ptr);
-  g_blob.ptr = nullptr;
-  g_blob.bytes = 0;
-}
-
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
-  if (fused_ok(w)) return multiply_fused(x, w, y, stream);
-  if (runtime() == Runtime::fused) note_fused_fallback();
-  multiply_chunked(x, w, y, stream);
-}
-
-void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
-  check_packed(x, w, "int8_cb4 multiply_gate");
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, void* scratch) {
+  check_packed(x, w, gate.h, "int8_cb4 multiply_gate");
   if (x.rows == 0) return;
-  ensure_workspace(stream, scratch_bytes(w.rows, w.cols, Epilogue::gate));
-  const Parts ws = split_workspace(static_cast<std::size_t>(w.rows) * w.cols, 0, 0);
+  const std::size_t need = scratch_bytes(w.rows, w.cols, Epilogue::gate);
+  const Parts ws = split_workspace(scratch, need, static_cast<std::size_t>(w.rows) * w.cols, 0, 0);
   launch_decode(w, 0, w.rows, ws.codes, stream);
   const Weight w8 = int8_view(ws.codes, w.scale, w.bias, w.rows, w.cols);
   int8::multiply_gate(x, w8, gate, stream);
 }
 
-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
-  multiply_swiglu_chunked(x, w, y, stream);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, void* scratch) {
+  multiply_swiglu_chunked(x, w, y, scratch, stream);
 }
 
 }

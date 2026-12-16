@@ -22,6 +22,7 @@ struct WarmShapeKey {
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
   attn::Path sparse = attn::Path::mma_int8;
+  linear::AsymMode asym = linear::AsymMode::int8;
   bool operator==(const WarmShapeKey&) const = default;
 };
 
@@ -62,6 +63,7 @@ struct GraphKey {
   std::uintptr_t qkv_stats_ptr = 0;
   std::uintptr_t qkv_v_peak_next_ptr = 0;
   std::uint64_t weights_hash = 0;
+  linear::AsymMode asym = linear::AsymMode::int8;
   bool operator==(const GraphKey&) const = default;
 };
 

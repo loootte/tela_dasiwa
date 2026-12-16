@@ -110,6 +110,7 @@ struct Options {
   bool has_explicit_preload_codecs = false;
   bool has_explicit_text_encoder = false;
   bool has_explicit_text_quant = false;
+  bool has_explicit_asym = false;
   bool has_explicit_cfg = false;
   bool has_explicit_sampler = false;
   bool has_explicit_megapixels = false;

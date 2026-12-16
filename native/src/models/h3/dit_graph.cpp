@@ -46,12 +46,20 @@ std::uint64_t hash_weights(const Model& model) {
     mix(static_cast<std::uint64_t>(blk.format));
     mix_ptr(blk.qkv.codes);
     mix_ptr(blk.qkv.scale);
+    mix_ptr(blk.qkv.block_scale);
+    mix_ptr(blk.qkv.codebook_lut);
     mix_ptr(blk.qkv.lora_down);
     mix_ptr(blk.qkv.lora_up);
     mix((std::uint64_t(blk.qkv.group_size) << 16) | std::uint64_t(blk.qkv.rank));
     mix_ptr(blk.out.codes);
+    mix_ptr(blk.out.block_scale);
+    mix_ptr(blk.out.codebook_lut);
     mix_ptr(blk.fc1.codes);
+    mix_ptr(blk.fc1.block_scale);
+    mix_ptr(blk.fc1.codebook_lut);
     mix_ptr(blk.fc2.codes);
+    mix_ptr(blk.fc2.block_scale);
+    mix_ptr(blk.fc2.codebook_lut);
     mix_ptr(blk.norm1);
     mix_ptr(blk.norm2);
     mix_ptr(blk.q_norm);
@@ -78,7 +86,7 @@ WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse};
+          b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse, p.asym};
 }
 
 GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
@@ -121,6 +129,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
       .weights_hash = hash_weights(model),
+      .asym = p.asym,
   };
 }
 

@@ -746,6 +746,30 @@ int main(int argc, char** argv) {
                 parse({"quant=dit=w4a8"}).overrides.linear == linear::Path::w4a8 &&
                 parse({"quant=dit=w4a8", "quant=dit=w4a4"}).overrides.linear == linear::Path::base,
             "quant=dit=w4a4 and quant=dit=w4a8 parse cleanly");
+    require(parse({"quant=dit=asym_w4a8:int8"}).overrides.asym == linear::AsymMode::int8 &&
+                parse({"quant=dit=asym_w4a8"}).overrides.asym == linear::AsymMode::int8 &&
+                parse({"quant=dit=asym_w4a8:chunk"}).overrides.asym == linear::AsymMode::chunk &&
+                parse({"quant=dit=asym_w4a8:fused"}).overrides.asym == linear::AsymMode::fused &&
+                parse({"quant=dit=cb4"}).overrides.asym == linear::AsymMode::fused &&
+                parse({"quant=dit=cb4-chunk"}).overrides.asym == linear::AsymMode::chunk &&
+                parse({"quant=dit=cb4"}).overrides.weights == linear::Format::int8 &&
+                parse({"quant=dit=asym_w4a8:fused", "quant=dit=int8"}).overrides.asym == linear::AsymMode::int8 &&
+                parse({"quant=dit=asym_w4a8:chunk", "quant=dit=int8"}).has_explicit_asym,
+            "asym_w4a8 and cb4 quant modes parse, and dit=int8 resets the mode");
+    expect_rejected("quant=dit=asym_w4a8:nope", "quant");
+    {
+      const std::string previous = tela::os::env_var("TELA_ASYM_W4A8");
+      tela::os::set_env("TELA_ASYM_W4A8", "chunk");
+      const engine::Options from_env = engine::parse(std::span<const std::string_view>{});
+      const engine::Options explicit_int8 = engine::parse(std::vector<std::string_view>{"quant=dit=int8"});
+      const model::Options replayed = model::parse(from_env, false);
+      if (previous.empty()) tela::os::unset_env("TELA_ASYM_W4A8");
+      else tela::os::set_env("TELA_ASYM_W4A8", previous.c_str());
+      require(from_env.overrides.asym == linear::AsymMode::chunk && replayed.overrides.asym == linear::AsymMode::chunk,
+              "TELA_ASYM_W4A8 selects the mode when no dit quant flag is set");
+      require(explicit_int8.overrides.asym == linear::AsymMode::int8 && explicit_int8.has_explicit_asym,
+              "explicit dit=int8 ignores TELA_ASYM_W4A8");
+    }
     for (const char* bad_quant : {"quant=", "quant=on", "quant=dit=", "quant==int8", "quant=dit=int8=extra",
                                   "quant=foo=int8", "quant=dit=int4", "quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8",
                                   "quant=dense=fp8", "quant=sparse=fp8", "quant=vae-enc=fp16", "quant=vae-dec=int8",
